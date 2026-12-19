@@ -65,7 +65,7 @@ from deskbuddy.legacy_audio import (
     write_wav,
 )
 from deskbuddy.legacy_worker import LegacyWorker, WorkerBusyError, WorkerClosedError
-from deskbuddy.legacy_robot import raise_if_cancelled
+from deskbuddy.legacy_robot import motion_stopped, observe_motion_task, raise_if_cancelled
 
 _ALLOW_MOCK = (
     os.getenv("DESKBUDDY_MOCK_HARDWARE", "").lower() in ("1", "true", "yes")
@@ -233,18 +233,26 @@ class MyFunctions:
         # While True - Loop forever.
         while True:
             if listening:
-                asyncio.sleep(1)
+                await asyncio.sleep(1)
             for i in range(10):
                 await asyncio.sleep(1)
             if blinking:
                 # for the numbers 10 to 0 set the lidblink position.
                 for x in range(10, 0, -1):
+                    if motion_stopped(_runtime_stop_event):
+                        return
                     await run_hardware_sync(picoh.move, getattr(picoh, "LIDBLINK", 3), x)
+                    if motion_stopped(_runtime_stop_event):
+                        return
                     await asyncio.sleep(0.01)
 
                 # for the numbers 0 to 10 set the lidblink position.
                 for x in range(0, 10):
+                    if motion_stopped(_runtime_stop_event):
+                        return
                     await run_hardware_sync(picoh.move, getattr(picoh, "LIDBLINK", 3), x)
+                    if motion_stopped(_runtime_stop_event):
+                        return
                     await asyncio.sleep(0.01)
 
                 # wait for a random amount of time for realistic blinking
@@ -255,14 +263,20 @@ class MyFunctions:
         global moving
         while True:
             if listening:
-                asyncio.sleep(1)
+                await asyncio.sleep(1)
             for i in range(10):
                 await asyncio.sleep(1)
             # if moving is True.
             if moving:
                 # Look in a random direction.
+                if motion_stopped(_runtime_stop_event):
+                    return
                 await run_hardware_sync(picoh.move, getattr(picoh, "EYETILT", 6), randint(2, 8))
+                if motion_stopped(_runtime_stop_event):
+                    return
                 await run_hardware_sync(picoh.move, getattr(picoh, "EYETURN", 2), randint(2, 8))
+                if motion_stopped(_runtime_stop_event):
+                    return
 
                 # Wait for between 0 and 5 seconds.
                 await asyncio.sleep(random() * 5)
@@ -277,7 +291,11 @@ class MyFunctions:
                 await asyncio.sleep(1)
             if moving:
                 # Move Picoh's HEADTURN motor to a random position between 3 and 7.
+                if motion_stopped(_runtime_stop_event):
+                    return
                 await run_hardware_sync(picoh.move, getattr(picoh, "HEADTURN", 1), randint(3, 7))
+                if motion_stopped(_runtime_stop_event):
+                    return
 
                 # wait for a random amount of time before moving again.
                 await asyncio.sleep(random() * 4)
@@ -293,7 +311,11 @@ class MyFunctions:
             if moving:
 
                 # Move Picoh's HEADNOD motor to a random position between 4 and 7.
+                if motion_stopped(_runtime_stop_event):
+                    return
                 await run_hardware_sync(picoh.move, getattr(picoh, "HEADNOD", 0), randint(4, 7))
+                if motion_stopped(_runtime_stop_event):
+                    return
 
                 # wait for a random amount of time before moving again.
                 await asyncio.sleep(random() * 4)
@@ -883,8 +905,10 @@ async def main(
             asyncio.create_task(MyFunctions.randomNod(), name="windows-buddy1-nod"),
             asyncio.create_task(MyFunctions.randomTurn(), name="windows-buddy1-turn"),
         ]
+        for motion_task in tasks[2:]:
+            motion_task.add_done_callback(observe_motion_task)
         done, _ = await asyncio.wait(
-            (*tasks, stop_task), return_when=asyncio.FIRST_COMPLETED
+            (*tasks[:2], stop_task), return_when=asyncio.FIRST_COMPLETED
         )
         if stop_task not in done:
             for task in done:

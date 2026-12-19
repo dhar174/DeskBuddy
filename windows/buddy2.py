@@ -65,7 +65,7 @@ from deskbuddy.legacy_audio import (
     write_wav,
 )
 from deskbuddy.legacy_worker import LegacyWorker, WorkerBusyError, WorkerClosedError
-from deskbuddy.legacy_robot import raise_if_cancelled
+from deskbuddy.legacy_robot import motion_stopped, observe_motion_task, raise_if_cancelled
 
 _ALLOW_MOCK = (
     os.getenv("DESKBUDDY_MOCK_HARDWARE", "").lower() in ("1", "true", "yes")
@@ -227,16 +227,26 @@ class MyFunctions:
     async def blinkLids(stop_event: asyncio.Event | None = None):
         global blinking
 
+        if stop_event is None:
+            stop_event = _runtime_stop_event
         while stop_event is None or not stop_event.is_set():
             # for i in range(10):
             #     await asyncio.sleep(1)
             if blinking:
                 for x in range(10, 0, -1):
+                    if motion_stopped(stop_event):
+                        return
                     await run_hardware_op(picoh.move, getattr(picoh, "LIDBLINK", 3), x)
+                    if motion_stopped(stop_event):
+                        return
                     await asyncio.sleep(0.01)
 
                 for x in range(0, 10):
+                    if motion_stopped(stop_event):
+                        return
                     await run_hardware_op(picoh.move, getattr(picoh, "LIDBLINK", 3), x)
+                    if motion_stopped(stop_event):
+                        return
                     await asyncio.sleep(0.01)
 
                 await asyncio.sleep(random() * 6)
@@ -244,34 +254,54 @@ class MyFunctions:
 
     async def randomLook(stop_event: asyncio.Event | None = None):
         global moving
+        if stop_event is None:
+            stop_event = _runtime_stop_event
         while stop_event is None or not stop_event.is_set():
             # for i in range(10):
             #     await asyncio.sleep(1)
             if moving:
+                if motion_stopped(stop_event):
+                    return
                 await run_hardware_op(picoh.move, getattr(picoh, "EYETILT", 6), randint(2, 8))
+                if motion_stopped(stop_event):
+                    return
                 await run_hardware_op(picoh.move, getattr(picoh, "EYETURN", 2), randint(2, 8))
+                if motion_stopped(stop_event):
+                    return
 
                 await asyncio.sleep(random() * 5)
             await asyncio.sleep(0.1)
 
     async def randomTurn(stop_event: asyncio.Event | None = None):
         global moving
+        if stop_event is None:
+            stop_event = _runtime_stop_event
         while stop_event is None or not stop_event.is_set():
             # for i in range(10):
             # await asyncio.sleep(1)
             if moving:
+                if motion_stopped(stop_event):
+                    return
                 await run_hardware_op(picoh.move, getattr(picoh, "HEADTURN", 1), randint(3, 7))
+                if motion_stopped(stop_event):
+                    return
 
                 await asyncio.sleep(random() * 4)
             await asyncio.sleep(0.1)
 
     async def randomNod(stop_event: asyncio.Event | None = None):
         global moving
+        if stop_event is None:
+            stop_event = _runtime_stop_event
         while stop_event is None or not stop_event.is_set():
             # for i in range(10):
             #     await asyncio.sleep(1)
             if moving:
+                if motion_stopped(stop_event):
+                    return
                 await run_hardware_op(picoh.move, getattr(picoh, "HEADNOD", 0), randint(4, 7))
+                if motion_stopped(stop_event):
+                    return
 
                 await asyncio.sleep(random() * 4)
             await asyncio.sleep(0.1)
@@ -762,14 +792,27 @@ async def main(
             raise RuntimeError("Running with MockPicoh is not permitted in production mode.")
         if globals().get("firstLoop", False):
             await run_hardware_op(picoh.reset)
+            raise_if_cancelled()
+            if stop.is_set():
+                return
             await asyncio.sleep(1)
+            raise_if_cancelled()
+            if stop.is_set():
+                return
             await run_hardware_op(picoh.setEyeBrightness, 1)
+            raise_if_cancelled()
+            if stop.is_set():
+                return
             await run_hardware_op(picoh.setEyeShape, defaultEyeshape)
+            raise_if_cancelled()
+            if stop.is_set():
+                return
 
         await run_hardware_op(
             picoh.say,
             "Hello my name is Cooper. Cooper stands for Conversational Office Organizer and Personal Entertainment Robot. Please give me a few moments to start up.",
         )
+        raise_if_cancelled()
         if stop.is_set():
             return
         print("Starting up...")
@@ -794,8 +837,10 @@ async def main(
             ),
         ]
         print("Tasks starting")
+        for motion_task in tasks[2:]:
+            motion_task.add_done_callback(observe_motion_task)
         done, _ = await asyncio.wait(
-            (*tasks, stop_task), return_when=asyncio.FIRST_COMPLETED
+            (*tasks[:2], stop_task), return_when=asyncio.FIRST_COMPLETED
         )
         if stop_task not in done:
             for task in done:
