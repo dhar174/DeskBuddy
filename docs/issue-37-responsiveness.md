@@ -175,6 +175,198 @@ polling and shutdown while blocking work is active, admission cancellation,
 late result suppression, and subsequent turn recovery. They also exercise
 transport uncertainty without replay. [Hosted source revision checks](https://github.com/dhar174/DeskBuddy/actions/runs/44485774940)
 
+## Cancellation fixes and independent requalification
+
+The corrected source is `31bf100a1f5d65d4deb75acfd1fb1df1bedbd55e`.
+The comparison uses the independent review's pinned source
+`b7faf381e10bf7c3d6ea480b784b1a16c2239c48`. The runtime code in that
+revision matches the historical measurement revision `1b7f343`.
+
+The audio delivery boundary gathers its stop waiter and propagates parent
+cancellation before delivering a result. The robot workflows check for pending
+cancellation after the LED cues and before capture, publication and speech.
+The hardware executor still owns any unresolved physical operation until its
+driver returns. A listener requires a key release and fresh press after an
+uncertain attempt or a busy audio worker rejects capture.
+
+Capture tracks the signed chunk extrema and global peak as audio arrives.
+The final multiplier determines which chunks can contain the trimming boundaries.
+The worker locates the exact qualifying samples, normalizes the retained range,
+and applies the original padding. The PCM tests compare WAV headers and frame
+bytes with a frozen reference, including negative full-scale samples and quiet
+nonzero backgrounds.
+
+### Matched qualification results
+
+The Windows build 26340 run completed 84 standard trials, eight diagnostics
+and two full candidate profiles. The trial controller recorded zero failed
+attempts. The pooled standard results below use **reviewed → corrected** values.
+
+| CPython | Heartbeats | Lag ≥20 ms | Lag ≥20 ms per 1,000 | p99 lag, ms | Max lag, ms | Gaps >50 ms | Max interval, ms | Probe p95 due-to-response, ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3.11.0 | 35,386 → 35,050 | 116 → 123 | 3.28 → 3.51 | 15.21 → 15.15 | 69.99 → 105.06 | 12 → 21 | 87.17 → 126.26 | 17.09 → 17.06 |
+| 3.12.2 | 35,105 → 34,795 | 154 → 70 | 4.39 → 2.01 | 15.47 → 15.05 | 97.09 → 115.87 | 24 → 10 | 101.61 → 120.81 | 16.40 → 16.29 |
+
+The corrected standard trials recorded 193 heartbeats at or above 20 ms and
+31 intervals above 50 ms. Both strict criteria remain unmet. The corrected
+standard trials recorded 19,859 successful authenticated probes and zero
+unsuccessful probes. Twenty-four of those responses arrived inside intervals
+above 50 ms.
+
+| CPython | Adapter | Median post-termination processing, ms | Late 25 ms windows | Lag ≥20 ms per 1,000 | p95 capture turn, ms | Probe p95 due-to-response, ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 3.11.0 | Root `buddy1` | 8.47 → 0.22 | 0/69 → 2/69 | 2.51 → 2.55 | 629.65 → 602.98 | 17.01 → 16.17 |
+| 3.11.0 | Windows `buddy1` | 9.49 → 0.23 | 5/69 → 2/69 | 2.63 → 5.09 | 632.59 → 627.72 | 18.32 → 20.34 |
+| 3.11.0 | Windows `buddy2` | 22.06 → 0.27 | 20/69 → 1/69 | 6.59 → 3.80 | 734.21 → 737.24 | 19.66 → 19.92 |
+| 3.12.2 | Root `buddy1` | 8.55 → 0.24 | 2/69 → 1/69 | 2.54 → 1.22 | 621.36 → 621.49 | 16.37 → 16.15 |
+| 3.12.2 | Windows `buddy1` | 8.54 → 0.24 | 2/69 → 1/69 | 2.14 → 1.90 | 615.94 → 618.22 | 16.09 → 16.23 |
+| 3.12.2 | Windows `buddy2` | 22.12 → 0.27 | 25/69 → 3/69 | 5.92 → 2.78 | 707.84 → 719.44 | 17.59 → 16.57 |
+
+Processing spans run from audio termination through padding. A fully observed
+25 ms window is late if an overlapping heartbeat interval ends with a
+scheduling error at or above 20 ms. Windows `buddy2` met both requested PCM
+improvement measures on both interpreters. Its overall p95 capture turn was
+3.03 ms longer on Python 3.11 and 11.60 ms longer on Python 3.12.
+
+Windows `buddy1` on Python 3.11 recorded a higher normalized late rate in all
+three matched pairs and 12 corrected gaps above 50 ms, up from two. Seven of
+the 12 overlapped the asynchronous `picoh_wait`, three overlapped fake Whisper,
+and two overlapped audio capture. One of those two also overlapped PCM
+postprocessing. Eight authenticated probe responses arrived within the 12 gaps.
+The Windows `buddy1` p95 probe timing worsened in two of three pairs on that
+interpreter. Its pooled p95 turn improved despite taking longer in two
+individual pairs. On Python 3.12, normalized lag fell for both `buddy1`
+adapters, and the pooled turn and probe changes were small. Timing varied by
+trial and workload. The interval correlations leave the cause of the
+Windows `buddy1` timing regression unresolved.
+
+### Timing controls
+
+The values below count callbacks at or above 20 ms over all callbacks in each
+control. The sleeping controls each have three trials per cell. Clock alignment
+and PCM isolation each have one trial per cell.
+
+| CPython | Source | Heartbeat alone | Authenticated sleeper | Clock alignment | PCM isolation |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 3.11.0 | Reviewed | 0/1,396 | 7/3,506 | 0/612 | 6/2,821 |
+| 3.11.0 | Corrected | 7/1,389 | 10/3,508 | 0/595 | 7/2,772 |
+| 3.12.2 | Reviewed | 51/1,363 | 6/3,496 | 0/550 | 3/2,773 |
+| 3.12.2 | Corrected | 7/1,399 | 5/3,519 | 0/547 | 5/2,779 |
+
+The clock-alignment trials produced zero early callbacks and zero gaps above
+50 ms. With the stock clock, the corrected standard trials recorded 30,122
+early callbacks on Python 3.11 and 29,589 on Python 3.12. A jump from an
+early callback to one at least 20 ms late occurred 3.75 and 1.93 times per
+1,000 early callbacks, respectively. Sleeping controls and precomputed PCM
+still produced misses with the stock clock. All observed misses remain in
+their corresponding totals. The run did not monitor background host activity.
+
+### Original full candidate benchmark rerun
+
+This table compares the documented historical candidate with the corrected
+candidate across the same 21 matched workload scenarios. Historical raw
+timestamp arrays were unavailable.
+
+| CPython | Lag ≥20 ms | Gaps >50 ms | p99 lag, ms | Peak lag, ms | Probe p95 due-to-response, ms | Skipped probes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3.11.0 | 55 → 76 | 0 → 4 | 14.82 → 15.01 | 32.26 → 121.57 | 16.04 → 16.60 | 17 → 48 |
+| 3.12.2 | 42 → 43 | 0 → 3 | 14.58 → 14.59 | 29.70 → 91.81 | 15.92 → 16.04 | 10 → 30 |
+
+| Scenario | Python 3.11 p95, ms | Python 3.12 p95, ms |
+| --- | ---: | ---: |
+| Desktop local turn through speech handoff | 258.48 → 262.33 | 254.74 → 264.50 |
+| Desktop cloud turn through speech handoff | 258.64 → 259.57 | 262.03 → 266.26 |
+| Root `buddy1` capture through transcript | 588.39 → 634.38 | 578.43 → 604.95 |
+| Windows `buddy1` capture through transcript | 584.01 → 589.00 | 589.96 → 669.03 |
+| Windows `buddy2` capture through transcript | 681.28 → 682.03 | 670.30 → 656.13 |
+
+The separate Windows `buddy2` idle case recorded two and one lag misses on
+Python 3.11 and 3.12, respectively, and zero gaps above 50 ms. Each calibration
+recorded 20 deliberate gaps above 50 ms. The matched totals exclude both
+of these cases. The matched corrected runs recorded zero probe errors and
+zero probe timeouts.
+
+### Regression receipts and merge recommendation
+
+Each locked interpreter passed 213 reviewed tests, 76 new regressions and
+the complete 724-test CPU Gate 1 suite. Lock consistency, Ruff lint and format,
+mypy and syntax checks for the three adapters passed. The eight original
+delivery regression failures reproduced on the pinned head on both interpreters.
+The corrected deterministic cancellation cases passed with dedicated worker
+threads and with the default executor. The tests verify transcript and reply
+state, physical operation accounting, and successful work after abandonment.
+
+Keep the merge hold in place. The cancellation fixes and Windows `buddy2` PCM
+improvement passed their checks and both strict heartbeat criteria remain unmet.
+These measurements use CPU fakes and authenticated localhost. The byte-level
+equivalence tests include noisy PCM, while the timing trials use fixed synthetic
+audio. Physical-device and live-model responsiveness remain unqualified.
+
+The external evidence directory is named for the corrected source SHA and
+contains the raw timestamps, trial order, exit receipts, stage distributions,
+signed-error and probe analysis, and the preserved original review archive.
+Verify its files against `checksums.sha256`.
+
+### Reproduction
+
+Use clean, detached checkouts of both source commits and two locked core/dev
+environments with CPython 3.11.0 and 3.12.2. Run the commands from the PR checkout
+that contains the qualification runner. In PowerShell, set the checkout,
+environment, evidence parent and original review archive paths for your host.
+The evidence directory's last component must be the corrected source SHA.
+
+```powershell
+$correctedSha = '31bf100a1f5d65d4deb75acfd1fb1df1bedbd55e'
+$reviewedSha = 'b7faf381e10bf7c3d6ea480b784b1a16c2239c48'
+git worktree add --detach $reviewedCheckout $reviewedSha
+git worktree add --detach $correctedCheckout $correctedSha
+$env:UV_PYTHON_DOWNLOADS = 'never'
+$env:UV_PROJECT_ENVIRONMENT = $env311
+uv sync --locked --group dev --python 3.11.0
+$env:UV_PROJECT_ENVIRONMENT = $env312
+uv sync --locked --group dev --python 3.12.2
+$python311 = Join-Path $env311 'Scripts/python.exe'
+$python312 = Join-Path $env312 'Scripts/python.exe'
+$evidence = Join-Path $evidenceParent $correctedSha
+$archivedReview = Join-Path $evidence 'original-review'
+New-Item -ItemType Directory -Path $archivedReview -Force
+Copy-Item -LiteralPath $originalReviewArchive -Destination $archivedReview
+$reviewHash = (Get-FileHash (Join-Path $archivedReview 'PR42-b7faf381-evidence.zip')).Hash
+if ($reviewHash -ne '21eeabd6639c99fdd4506841cda1a87af6709f47b4dfd22946bd5cfdbbbed9dc') { throw 'Review archive checksum mismatch' }
+& $python312 tests/support/issue37_qualification.py --reviewed $reviewedCheckout --corrected $correctedCheckout --corrected-sha $correctedSha --python311 $python311 --python312 $python312 --evidence $evidence
+if ($LASTEXITCODE) { throw 'Qualification runner failed' }
+& $python312 tests/support/analyze_issue37_requalification.py $evidence
+if ($LASTEXITCODE) { throw 'Qualification analysis failed' }
+```
+
+The controller runs one trial process at a time, reverses the lead revision
+between matched pairs and records the order, timestamps and exit receipts.
+The seven standard scenarios each run three times per interpreter per revision.
+The clock-alignment and PCM-isolation controls run once per interpreter per
+revision and have separate totals. A completed trial must have a verified
+receipt and digest before the controller can skip it on resume.
+
+The heartbeat period is 5 ms and authenticated probes run every 20 ms. Each
+trial has three warmups and 20 measured repetitions with 10 ms settle
+intervals. The sleeping workload runs for 310 ms and idle observations run for
+250 ms. Fake audio reads take 1 ms, fake Whisper takes 10 ms, and the measured
+capture path adds a 250 ms fake Whisper stall. The raw heartbeat and probe
+streams also cover the warmups, consistent with the independent review.
+All event correlations use `perf_counter`. The standard trials retain the
+production loop clock configuration.
+
+After the paired trials, run the original benchmark on the corrected checkout
+with each interpreter. Run each timing job to completion before starting the next.
+
+```powershell
+foreach ($python in $python311, $python312) {
+    $version = & $python -c 'import sys; print(sys.version_info.minor)'
+    $output = Join-Path $evidence "full-benchmark/corrected-3$version.json"
+    & $python tests/support/measure_legacy_responsiveness.py --target-checkout $correctedCheckout --json-output $output --warmups 3 --repetitions 20 --heartbeat-ms 5 --stall-ms 250 --settle-ms 10 --fake-sync-delay-ms 0 --idle-window-ms 250 --audio-read-delay-ms 1 --whisper-delay-ms 10 --watchdog-seconds 25
+    if ($LASTEXITCODE) { throw "Full candidate benchmark failed on Python 3.$version" }
+}
+```
+
 ## Opt-in qualification on a provisioned runtime
 
 Live inference, GPU headroom, and physical capture and playback remain
