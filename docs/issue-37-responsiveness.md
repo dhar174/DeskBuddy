@@ -4,6 +4,9 @@
 [Issue #6 acceptance audit](issue-6-final-acceptance-audit.md). The baseline is
 `fb5f2c9db5e36de2cbf5884fec7f539a30dd5681`.
 
+See the [follow-up qualification](#follow-up-cancellation-and-responsiveness-qualification)
+for the latest results and merge hold.
+
 ## Operation inventory
 
 The desktop loop acknowledges a transcript, generates one reply, and hands it
@@ -366,6 +369,168 @@ foreach ($python in $python311, $python312) {
     if ($LASTEXITCODE) { throw "Full candidate benchmark failed on Python 3.$version" }
 }
 ```
+
+## Follow-up cancellation and responsiveness qualification
+
+The second pass uses `464f3f07c6a22dbce6090b50bed3032279ab93f2` for both
+the corrected runtime and the measurement tools. The reviewed checkout remains
+`b7faf381e10bf7c3d6ea480b784b1a16c2239c48`. The first pass above used
+`31bf100a` for the runtime and `813903a9` for the measurement tools.
+
+### What changed
+
+- A pending worker call now receives cancellation when its caller requests it.
+  The thread claims the call under the same future lock. If the thread already
+  owns the call, the caller detaches and the owner waits for actual completion.
+  Admission checks runtime stop again after queuing. Stop during cleanup
+  discards a failed capture as well as a successful one.
+- A held press cannot cue another LED after a failed capture attempt. An
+  abandoned worker blocks the cue itself. Reply history advances only after
+  speech succeeds, and the recording completion LED has a cancellation check.
+- Optional motion failures are logged and retire the failed task. Listener
+  and server failures still stop the runtime. Cancellation and shutdown
+  interrupt motion sequences between driver calls. The hardware executor
+  retains its completed and uncertain outcomes without replay.
+- Idle listeners still poll at 100 ms while live. Runtime stop wakes the poll
+  directly. A shorter shutdown changes how many callbacks the benchmark can
+  observe, so compare rates as well as counts.
+- Both sides use the same benchmark harness. It rejects early listener and
+  motion exits, task failures and shutdown timeouts. Idle durations now use
+  elapsed time. The nominal 250 ms idle and 310 ms sleep requests still use
+  the stock event loop, which can wake early on this host.
+
+### Verification on the follow-up source
+
+CPython 3.11.0 and 3.12.2 each passed all 213 tests in the reviewed modules,
+163 Issue #37 tests and 811 tests in the default CPU Gate 1 suite. Gate 1
+includes both focused sets. Each command exited 0, including the lock check,
+Ruff lint and format checks, mypy and the three legacy adapter syntax checks.
+The archived logs and command arrays are under `regression/python311` and
+`regression/python312` in the evidence directory named for the source SHA.
+
+**Keep the merge hold.** The follow-up passed the deterministic cancellation
+and PCM checks. On Windows build 26340, the corrected standard runs had **163
+of 59,774 callbacks at or above 20 ms** and **21 intervals above 50 ms**.
+The p99 values describe the distribution. Neither gate uses a percentile.
+
+### Standard trials
+
+The 84 paired standard trials compare reviewed → corrected. The counts include
+warmup callbacks. No diagnostic or calibration samples enter these totals.
+
+| CPython | Heartbeats | Lag ≥20 ms | Per 1,000 | p99 lag (ms) | Max lag (ms) | Gaps >50 ms | Max interval (ms) | Probe p95 due-to-response (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3.11.0 | 34,960 → 29,910 | 102 → 85 | 2.92 → 2.84 | 15.06 → 15.09 | 41.39 → 886.73 | 4 → 21 | 60.13 → 887.47 | 16.46 → 16.77 |
+| 3.12.2 | 34,714 → 29,864 | 110 → 78 | 3.17 → 2.61 | 15.19 → 15.21 | 54.15 → 30.60 | 5 → 0 | 71.16 → 48.29 | 16.21 → 16.12 |
+
+All 16,913 attempted authenticated probes succeeded, including 17 responses
+inside intervals over 50 ms. The schedule skipped 292 probe periods on 3.11
+and 48 on 3.12. Successful responses do not erase a heartbeat miss.
+
+### Robot capture trials
+
+| CPython | Adapter | Median post-termination processing (ms) | Late 25 ms windows | Lag ≥20 ms per 1,000 | p95 turn (ms) | p95 probe due-to-response (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 3.11.0 | Root buddy1 | 8.37 → 0.23 | 4/69 → 1/69 | 2.28 → 1.95 | 592.26 → 585.88 | 16.18 → 16.32 |
+| 3.11.0 | Windows buddy1 | 8.35 → 0.22 | 4/69 → 2/69 | 2.98 → 2.11 | 589.87 → 576.99 | 16.23 → 16.27 |
+| 3.11.0 | Windows buddy2 | 21.62 → 0.26 | 22/69 → 2/69 | 4.04 → 4.35 | 697.68 → 797.37 | 16.98 → 16.88 |
+| 3.12.2 | Root buddy1 | 8.52 → 0.23 | 4/69 → 4/69 | 2.31 → 2.64 | 602.97 → 589.71 | 16.15 → 16.13 |
+| 3.12.2 | Windows buddy1 | 8.51 → 0.23 | 4/69 → 2/69 | 2.58 → 1.97 | 593.35 → 588.76 | 16.01 → 15.97 |
+| 3.12.2 | Windows buddy2 | 21.77 → 0.26 | 18/69 → 1/69 | 3.84 → 2.85 | 685.89 → 672.32 | 16.50 → 16.10 |
+
+The preceding table includes all 69 windows per cell for comparison with the
+first pass. The following breakdown uses only the 60 measured operations in
+each cell, selected by the raw operation markers. A late window uses the same
+overlapping-interval rule as above. Shutdown runs from the stop request until
+the benchmark collects the listener and its companion tasks.
+
+| CPython | Adapter | Median PCM after termination, ms | Late 25 ms windows | Median shutdown, ms |
+| --- | --- | ---: | ---: | ---: |
+| 3.11.0 | Root `buddy1` | 8.35 → 0.23 | 4/60 → 1/60 | 93.18 → 0.30 |
+| 3.11.0 | Windows `buddy1` | 8.32 → 0.22 | 2/60 → 2/60 | 93.38 → 0.29 |
+| 3.11.0 | Windows `buddy2` | 21.54 → 0.26 | 20/60 → 2/60 | 93.73 → 0.30 |
+| 3.12.2 | Root `buddy1` | 8.52 → 0.23 | 3/60 → 3/60 | 93.07 → 0.32 |
+| 3.12.2 | Windows `buddy1` | 8.49 → 0.23 | 2/60 → 2/60 | 93.61 → 0.30 |
+| 3.12.2 | Windows `buddy2` | 21.74 → 0.26 | 15/60 → 1/60 | 93.32 → 0.31 |
+
+Windows `buddy2` improved both PCM measures on both interpreters. On 3.11,
+its first corrected capture trial accounted for 15 of the 21 long gaps and
+had a p95 turn of 1,547.32 ms. The next two trials had p95 turns of 667.75
+and 661.68 ms. The longest gap in trial 1 lasted 887.47 ms. The worker
+recorded 186 events within it, including the end of capture and WAV removal.
+About 435 ms elapsed from unlink completion to the next heartbeat. These
+timestamps show worker progress during the gap and leave its cause unresolved.
+All three trials remain in the results.
+
+The earlier Windows `buddy1` capture regression on 3.11 did not recur across
+all pairs. The normalized late rate and p95 probe time improved in two pairs,
+and p95 turn time improved in all three. On 3.12, root `buddy1` capture lag
+worsened in two pairs despite shorter p95 turns in all three. Root idle on
+3.11 recorded 2.66 → 6.56 misses per 1,000 and 16.86 → 32.50 ms p95 probe
+time. The first corrected trial had four long gaps and a 50.39 ms p95 probe
+time, followed by 16.20 and 16.27 ms. Windows `buddy2` idle on 3.12 rose
+from 1.77 to 2.76 misses per 1,000, with the increase confined to one pair.
+These differences warrant caution when interpreting pooled timings.
+
+### Sleeping controls and diagnostics
+
+The first four timing columns report misses / callbacks. The two sleeping
+controls count toward acceptance. The eight diagnostics are separate.
+
+| CPython | Revision | Heartbeat alone | Authenticated sleeper | Clock alignment | PCM isolation | Standard early | Early-to-late / 1,000 early | Successful probes inside long gaps |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3.11.0 | b7faf381 | 1/1,412 | 12/3,488 | 3/584 | 5/2,744 | 30,134 | 3.35 | 6 |
+| 3.11.0 | corrected | 1/1,412 | 6/3,480 | 3/564 | 9/2,354 | 25,500 | 3.22 | 17 |
+| 3.12.2 | b7faf381 | 16/1,380 | 9/3,487 | 4/544 | 4/2,734 | 29,598 | 3.18 | 4 |
+| 3.12.2 | corrected | 10/1,382 | 8/3,485 | 3/553 | 2/2,377 | 25,194 | 2.70 | 0 |
+
+Clock alignment still produced late callbacks in each diagnostic. The
+PCM-isolation control bypasses post-capture processing with checked output
+while corrected capture still collects chunk statistics. Neither control
+identifies a single cause for the misses. No control misses were subtracted.
+The stock Proactor loop reported 15.625 ms resolution. The shortest observed
+idle and sleeping operations were 219.47 and 281.60 ms across both revisions.
+
+### Original full candidate benchmark
+
+| CPython | Matched scenarios | Lag ≥20 ms | Gaps >50 ms | p99 lag (ms) | Max lag (ms) | Probe p95 due-to-response (ms) | Skipped probes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3.11.0 | 21 | 51 | 2 | 15.05 | 31.42 | 16.30 | 19 |
+| 3.12.2 | 21 | 37 | 2 | 14.78 | 41.94 | 15.95 | 22 |
+
+Compared with the documented historical candidate, the matched profiles
+recorded 55 → 51 and 42 → 37 lag misses on 3.11 and 3.12. Both went from
+zero to two gaps over 50 ms. Historical timestamp arrays remain unavailable.
+Neither rerun recorded a probe timeout or error. The unmatched Windows
+`buddy2` idle workload recorded one and zero lag misses respectively and
+no long gaps. Each separate calibration produced 20 deliberate long gaps.
+
+| Scenario | Historical → follow-up p95 on 3.11, ms | Historical → follow-up p95 on 3.12, ms |
+| --- | ---: | ---: |
+| Desktop local turn through speech handoff | 258.48 → 265.67 | 254.74 → 253.74 |
+| Desktop cloud turn through speech handoff | 258.64 → 265.09 | 262.03 → 268.87 |
+| Root `buddy1` capture through transcript | 588.39 → 574.27 | 578.43 → 575.48 |
+| Windows `buddy1` capture through transcript | 584.01 → 577.65 | 589.96 → 578.22 |
+| Windows `buddy2` capture through transcript | 681.28 → 669.73 | 670.30 → 666.66 |
+
+### Reproducing the follow-up
+
+Use the [reproduction commands](#reproduction) above with a fresh evidence
+root, a fresh corrected checkout and the follow-up commit
+`464f3f07c6a22dbce6090b50bed3032279ab93f2` as both `$correctedSha` and the
+runner checkout. Reuse the clean detached reviewed checkout if present.
+Keep the standard, diagnostic and full runs sequential. The controller
+reported zero failed attempts. The long gaps above are included in the raw
+data. No external cause was confirmed.
+
+The external evidence directory contains the exact commands, timestamps,
+runner hashes, exit receipts and original review archive. To reproduce the
+supplemental measured-only table from a copy of that evidence, run
+`& $python312 "$evidence/reproduction/measured-turns.py" $evidence tests/support`
+after analysis. This reads the 92 verified trials and writes
+`analysis/measured-turns.csv`. The original analysis retains all callbacks.
+The report covers CPU fakes and authenticated loopback only. No physical
+device, live model or external service was qualified.
 
 ## Opt-in qualification on a provisioned runtime
 
