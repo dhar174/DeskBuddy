@@ -1447,45 +1447,87 @@ async def _run_robot_listener_case(
         started = time.perf_counter()
         task = asyncio.create_task(original_callable(**kwargs))
         idle_tasks = [asyncio.create_task(coroutine()) for _, coroutine in idle_coroutines]
-        if mode == "capture":
-            try:
-                await asyncio.wait_for(transcript_event.wait(), timeout=10.0)
-            except TimeoutError as error:
-                if not task.done():
-                    task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
-                module.MyFunctions.send_response = base_send_response
-                raise RuntimeError(
-                    f"{variant} listener did not publish fake transcript; "
-                    f"calls={counts}, keyboard_checks={keyboard.calls}, "
-                    f"recording={getattr(module, 'recording', None)}, "
-                    f"recorded={getattr(module, 'recorded', None)}"
-                ) from error
-            turn_ms = (time.perf_counter() - started) * 1000.0
-        else:
-            await asyncio.sleep(idle_window_ms / 1000.0)
-            turn_ms = None
+        monitored_tasks = [
+            ("listener", task),
+            *zip((name for name, _ in idle_coroutines), idle_tasks),
+        ]
+        transcript_waiter: asyncio.Task[bool] | None = None
+        error: BaseException | None = None
+        try:
+            if mode == "capture":
+                transcript_waiter = asyncio.create_task(transcript_event.wait())
+                completed, _ = await asyncio.wait(
+                    (task, transcript_waiter),
+                    timeout=10.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                turn_ms = (time.perf_counter() - started) * 1000.0
+                if task not in completed and transcript_waiter not in completed:
+                    raise RuntimeError(
+                        f"{variant} listener did not publish fake transcript; "
+                        f"calls={counts}, keyboard_checks={keyboard.calls}, "
+                        f"recording={getattr(module, 'recording', None)}, "
+                        f"recorded={getattr(module, 'recorded', None)}"
+                    )
+                operation_ms = turn_ms
+            else:
+                await asyncio.sleep(idle_window_ms / 1000.0)
+                operation_ms = (time.perf_counter() - started) * 1000.0
+                turn_ms = None
+
+            for name, monitored in monitored_tasks:
+                if monitored.done():
+                    if not monitored.cancelled() and (failure := monitored.exception()) is not None:
+                        raise RuntimeError(f"{variant} {name} failed before shutdown") from failure
+                    raise RuntimeError(f"{variant} {name} stopped before shutdown")
+        except BaseException as failure:
+            error = failure
+
         shutdown_started = time.perf_counter()
         if stop_event is not None:
             stop_event.set()
         elif not task.done():
             task.cancel()
+        expected_cancellations = set(idle_tasks)
+        if stop_event is None:
+            expected_cancellations.add(task)
         for idle_task in idle_tasks:
-            idle_task.cancel()
+            if not idle_task.done():
+                idle_task.cancel()
+        if transcript_waiter is not None and not transcript_waiter.done():
+            transcript_waiter.cancel()
+        cleanup_tasks = [task, *idle_tasks]
+        if transcript_waiter is not None:
+            cleanup_tasks.append(transcript_waiter)
         try:
-            await asyncio.wait_for(
-                asyncio.gather(task, *idle_tasks, return_exceptions=True),
-                timeout=3.0,
-            )
-        except asyncio.CancelledError:
-            pass
-        except TimeoutError:
-            pass
+            _, pending = await asyncio.wait(cleanup_tasks, timeout=3.0)
+        finally:
+            for cleanup_task in cleanup_tasks:
+                if not cleanup_task.done():
+                    # A non-cooperative task remains owned by the child process and
+                    # may outlive this attempt. Observe its eventual exception.
+                    cleanup_task.add_done_callback(
+                        lambda finished: None if finished.cancelled() else finished.exception()
+                    )
+                    cleanup_task.cancel()
+                elif not cleanup_task.cancelled():
+                    cleanup_task.exception()
         shutdown_ms = (time.perf_counter() - shutdown_started) * 1000.0
         module.MyFunctions.send_response = base_send_response
+        if isinstance(error, asyncio.CancelledError):
+            raise error
+        if pending:
+            raise RuntimeError(f"{variant} listener shutdown timed out")
+        if error is not None:
+            raise error
+        for name, monitored in monitored_tasks:
+            if monitored.cancelled():
+                if monitored not in expected_cancellations:
+                    raise RuntimeError(f"{variant} {name} cancelled during shutdown")
+            elif (failure := monitored.exception()) is not None:
+                raise RuntimeError(f"{variant} {name} failed during shutdown") from failure
         return {
-            "operation_ms": turn_ms if turn_ms is not None else idle_window_ms,
+            "operation_ms": operation_ms,
             "turn_ms": turn_ms,
             "shutdown_ms": shutdown_ms,
         }
