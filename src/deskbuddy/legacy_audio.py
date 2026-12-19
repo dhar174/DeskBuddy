@@ -41,28 +41,64 @@ def _raise_if_stopped(stop: Event | CaptureStopToken | None) -> None:
         raise CaptureStopped("audio capture stopped")
 
 
-def _normalize(samples: array) -> array:
-    if not samples:
-        return array("h")
-    peak = max(abs(sample) for sample in samples)
-    if peak == 0:
-        return array("h", samples)
-    multiplier = 16384.0 / peak
-    return array("h", (int(sample * multiplier) for sample in samples))
+def _trim_bounds(
+    samples: array,
+    chunks: list[tuple[int, int, int, int]],
+    multiplier: float,
+    threshold: int,
+    stop: Event | CaptureStopToken | None,
+) -> tuple[int, int]:
+    """Locate the retained range using the threshold after normalization."""
+    first_chunk: tuple[int, int, int, int] | None = None
+    for chunk in chunks:
+        _raise_if_stopped(stop)
+        _, _, minimum, maximum = chunk
+        if max(abs(int(minimum * multiplier)), abs(int(maximum * multiplier))) > threshold:
+            first_chunk = chunk
+            break
+    if first_chunk is None:
+        _raise_if_stopped(stop)
+        return 0, 0
 
+    start = first_chunk[0]
+    while abs(int(samples[start] * multiplier)) <= threshold:
+        if start % 4096 == 0:
+            _raise_if_stopped(stop)
+        start += 1
 
-def _trim(samples: array, threshold: int) -> array:
-    start = next(
-        (index for index, sample in enumerate(samples) if abs(sample) > threshold),
-        None,
-    )
-    if start is None:
-        return array("h")
+    for chunk in reversed(chunks):
+        _raise_if_stopped(stop)
+        _, _, minimum, maximum = chunk
+        if max(abs(int(minimum * multiplier)), abs(int(maximum * multiplier))) > threshold:
+            end = chunk[1] - 1
+            break
+    else:
+        # The first qualifying chunk also qualifies in reverse.
+        raise AssertionError("qualifying PCM chunk disappeared")
 
-    end = len(samples) - 1
-    while end >= start and abs(samples[end]) <= threshold:
+    while abs(int(samples[end] * multiplier)) <= threshold:
+        if end % 4096 == 0:
+            _raise_if_stopped(stop)
         end -= 1
-    return array("h", samples[start : end + 1])
+    return start, end + 1
+
+
+def _normalize_range(
+    samples: array,
+    start: int,
+    end: int,
+    multiplier: float,
+    stop: Event | CaptureStopToken | None,
+) -> array:
+    """Normalize only retained samples, retaining the original truncation."""
+    normalized = array("h")
+    for offset in range(start, end, 4096):
+        _raise_if_stopped(stop)
+        normalized.extend(
+            int(sample * multiplier) for sample in samples[offset : min(offset + 4096, end)]
+        )
+    _raise_if_stopped(stop)
+    return normalized
 
 
 def capture_pcm(
@@ -96,6 +132,8 @@ def capture_pcm(
         silent_chunks = 0
         speech_started = False
         samples = array("h")
+        chunks: list[tuple[int, int, int, int]] = []
+        peak = 0
 
         while True:
             _raise_if_stopped(stop)
@@ -103,10 +141,15 @@ def capture_pcm(
             if byteorder == "big":
                 chunk.byteswap()
             _raise_if_stopped(stop)
+            minimum = min(chunk)
+            maximum = max(chunk)
+            peak = max(peak, abs(minimum), abs(maximum))
+            start = len(samples)
             samples.extend(chunk)
+            chunks.append((start, len(samples), minimum, maximum))
 
             # This intentionally matches the old adapters' max(sample) VAD.
-            silent = max(chunk) < threshold
+            silent = maximum < threshold
             if silent and speech_started:
                 silent_chunks += 1
             elif not silent and not speech_started:
@@ -118,8 +161,9 @@ def capture_pcm(
         _raise_if_stopped(stop)
         sample_width = audio.get_sample_size(audio_format)
 
-    normalized = _normalize(samples)
-    trimmed = _trim(normalized, threshold)
+    multiplier = 16384.0 / peak if peak else 1.0
+    start, end = _trim_bounds(samples, chunks, multiplier, threshold, stop)
+    trimmed = _normalize_range(samples, start, end, multiplier, stop)
     padding = array("h", [0]) * int(0.5 * rate)
     result = array("h", padding)
     result.extend(trimmed)
