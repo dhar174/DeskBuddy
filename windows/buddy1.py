@@ -55,6 +55,7 @@ from transport import (
     validate_wait_arguments,
 )
 from transport.transcripts import TranscriptQueue, is_valid_transcript_text
+from transport.protocol import ExecutionOutcomeUnknown, TransportError, TransportErrorCode
 from deskbuddy.legacy_audio import (
     CaptureStopped,
     CaptureStopToken,
@@ -64,6 +65,7 @@ from deskbuddy.legacy_audio import (
     write_wav,
 )
 from deskbuddy.legacy_worker import LegacyWorker, WorkerBusyError, WorkerClosedError
+from deskbuddy.legacy_robot import raise_if_cancelled
 
 _ALLOW_MOCK = (
     os.getenv("DESKBUDDY_MOCK_HARDWARE", "").lower() in ("1", "true", "yes")
@@ -329,6 +331,7 @@ class MyFunctions:
         global priorTranscription
         global lastReplyMessage
         global priorReplyMessage
+        raise_if_cancelled()
         print("in send_response")
         if not is_valid_transcript_text(text):
             recorded = False
@@ -349,14 +352,17 @@ class MyFunctions:
     async def reply(text):
         global lastReplyMessage
         global priorReplyMessage
+        raise_if_cancelled()
         print("Replying: " + text)
         if text is not None and text.strip():
             print(text)
-            priorReplyMessage = lastReplyMessage
-            lastReplyMessage = text
             await MyFunctions.baseCol(8, 0, 0)
+            raise_if_cancelled()
             await MyFunctions.picoh_wait(0.1)
             print("about to speak")
+            raise_if_cancelled()
+            priorReplyMessage = lastReplyMessage
+            lastReplyMessage = text
             await MyFunctions.picoh_say(text)
             await MyFunctions.picoh_wait(0.1)
         return
@@ -464,9 +470,16 @@ class MyFunctions:
         recorded = False
         recording = False
         result = None
+        release_required = False
         try:
             while not stop.is_set():
                 try:
+                    raise_if_cancelled()
+                    if release_required:
+                        if keyboard is not None and not keyboard.is_pressed("space"):
+                            release_required = False
+                        await asyncio.sleep(0.1)
+                        continue
                     pressed = (
                         can_listen
                         and keyboard is not None
@@ -475,13 +488,15 @@ class MyFunctions:
                     )
                     if pressed and not recorded:
                         await MyFunctions.baseCol(0, 8, 0)
-                        if stop.is_set():
+                        raise_if_cancelled()
+                        if stop.is_set() or audio_stop.is_set():
                             break
                         can_listen = False
                         listening = True
                         print("Recording started")
                         recording = True
                         capture_token = CaptureStopToken(audio_stop)
+                        raise_if_cancelled()
                         has_result, captured = await submit_until_stopped(
                             worker,
                             lambda: _capture_operation(capture_token, 30),
@@ -509,6 +524,7 @@ class MyFunctions:
                                 if stop.is_set() or audio_stop.is_set():
                                     break
                                 continue
+                            raise_if_cancelled()
                             transcript_text = (
                                 captured.get("text") if isinstance(captured, dict) else None
                             )
@@ -530,8 +546,26 @@ class MyFunctions:
                 except asyncio.CancelledError:
                     audio_stop.set()
                     raise
+                except (ExecutionOutcomeUnknown, TransportError) as exc:
+                    raise_if_cancelled()
+                    print(f"Hardware turn unavailable: {exc}")
+                    recording = False
+                    recorded = False
+                    result = None
+                    can_listen = True
+                    listening = False
+                    if (
+                        isinstance(exc, ExecutionOutcomeUnknown)
+                        or exc.code == TransportErrorCode.EXECUTION_OUTCOME_UNKNOWN
+                    ):
+                        release_required = True
+                    if stop.is_set() or audio_stop.is_set():
+                        break
                 except (CaptureStopped, WorkerBusyError, WorkerClosedError) as exc:
+                    raise_if_cancelled()
                     print(f"Audio turn unavailable: {exc}")
+                    if isinstance(exc, WorkerBusyError):
+                        release_required = True
                     recording = False
                     recorded = False
                     result = None
@@ -542,6 +576,7 @@ class MyFunctions:
                     if audio_stop.is_set():
                         break
                 except Exception as exc:
+                    raise_if_cancelled()
                     print(exc)
                     recording = False
                     recorded = False
