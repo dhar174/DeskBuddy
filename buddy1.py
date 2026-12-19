@@ -22,7 +22,12 @@ from deskbuddy.legacy_audio import (
     write_wav,
 )
 from deskbuddy.legacy_worker import LegacyWorker, WorkerBusyError, WorkerClosedError
-from deskbuddy.legacy_robot import motion_stopped, observe_motion_task, raise_if_cancelled
+from deskbuddy.legacy_robot import (
+    motion_stopped,
+    observe_motion_task,
+    raise_if_cancelled,
+    wait_for_next_poll,
+)
 from typing import Any
 
 try:
@@ -369,9 +374,9 @@ class MyFunctions:
             await MyFunctions.picoh_wait(0.1)
             print("about to speak")
             raise_if_cancelled()
+            await MyFunctions.picoh_say(text)
             priorReplyMessage = lastReplyMessage
             lastReplyMessage = text
-            await MyFunctions.picoh_say(text)
             await MyFunctions.picoh_wait(0.1)
         return
 
@@ -462,6 +467,7 @@ class MyFunctions:
             recording = False
             _release_audio_worker(worker, owns_worker)
         await MyFunctions.baseCol(0, 0, 5)
+        raise_if_cancelled()
         recorded = True
         print("Recording stopped")
         return result
@@ -480,13 +486,13 @@ class MyFunctions:
         result = None
         release_required = False
         try:
-            while not stop.is_set():
+            while not stop.is_set() and not audio_stop.is_set():
                 try:
                     raise_if_cancelled()
                     if release_required:
                         if keyboard is not None and not keyboard.is_pressed("space"):
                             release_required = False
-                        await asyncio.sleep(0.1)
+                        await wait_for_next_poll(stop)
                         continue
                     pressed = (
                         listening
@@ -495,6 +501,13 @@ class MyFunctions:
                         and not recording
                     )
                     if pressed and not recorded:
+                        raise_if_cancelled()
+                        if stop.is_set() or audio_stop.is_set():
+                            break
+                        # A failed cue or abandoned capture consumes this press.
+                        release_required = True
+                        if worker.abandoned:
+                            continue
                         await MyFunctions.baseCol(0, 8, 0)
                         raise_if_cancelled()
                         if stop.is_set() or audio_stop.is_set():
@@ -521,6 +534,7 @@ class MyFunctions:
                             if stop.is_set() or audio_stop.is_set():
                                 break
                         else:
+                            release_required = False
                             result = captured
                             recorded = True
                             await MyFunctions.picoh_wait(0.25)
@@ -579,7 +593,7 @@ class MyFunctions:
                     recording = False
                     recorded = False
                     result = None
-                await asyncio.sleep(0.1)
+                await wait_for_next_poll(stop)
         finally:
             audio_stop.set()
             recording = False

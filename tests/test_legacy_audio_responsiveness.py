@@ -15,7 +15,7 @@ import pytest
 
 import buddy1
 from deskbuddy import legacy_audio
-from deskbuddy.legacy_worker import LegacyWorker, WorkerBusyError
+from deskbuddy.legacy_worker import LegacyWorker
 from transport import RobotClient, TransportConfig
 from transport.transcripts import TranscriptQueue
 from windows import buddy1 as windows_buddy1
@@ -470,8 +470,6 @@ async def test_late_whisper_result_is_abandoned_then_next_turn_succeeds(
     second_capture_stop = threading.Event()
     monkeypatch.setattr(adapter, "listening", True)
     original_send_response = adapter.MyFunctions.send_response
-    original_submit = worker.submit
-    busy_rejected = asyncio.Event()
     old_work_finished = asyncio.Event()
     keyboard_checks: asyncio.Queue[bool] = asyncio.Queue()
     color_calls: list[tuple[int, ...]] = []
@@ -488,13 +486,6 @@ async def test_late_whisper_result_is_abandoned_then_next_turn_succeeds(
 
     keyboard = ObservedKeyboard(True)
 
-    async def observe_submit(*args: Any, **kwargs: Any) -> Any:
-        try:
-            return await original_submit(*args, **kwargs)
-        except WorkerBusyError:
-            busy_rejected.set()
-            raise
-
     async def record_color(*rgb: int) -> None:
         color_calls.append(rgb)
 
@@ -505,26 +496,25 @@ async def test_late_whisper_result_is_abandoned_then_next_turn_succeeds(
     monkeypatch.setattr(adapter.MyFunctions, "send_response", publish_and_stop)
     monkeypatch.setattr(adapter.MyFunctions, "baseCol", record_color)
     monkeypatch.setattr(adapter, "keyboard", keyboard)
-    monkeypatch.setattr(worker, "submit", observe_submit)
     second_listener = asyncio.create_task(
         adapter.MyFunctions.listen(second_stop, worker, second_capture_stop)
     )
     try:
         assert await asyncio.wait_for(keyboard_checks.get(), 2) is True
-        await asyncio.wait_for(busy_rejected.wait(), 2)
+        assert await asyncio.wait_for(keyboard_checks.get(), 2) is True
         assert len(backend.constructor_threads) == 1
-        assert color_calls == [(0, 8, 0)]
+        assert color_calls == []
         release_late.set()
         await asyncio.wait_for(old_work_finished.wait(), 2)
         assert await asyncio.wait_for(keyboard_checks.get(), 2) is True
-        assert color_calls == [(0, 8, 0)]
+        assert color_calls == []
         assert len(backend.constructor_threads) == 1
         keyboard.pressed = False
         assert await asyncio.wait_for(keyboard_checks.get(), 2) is False
         keyboard.pressed = True
         await _wait_for_thread_event(model.started[1])
         await asyncio.wait_for(second_listener, 2)
-        assert color_calls == [(0, 8, 0), (0, 8, 0)]
+        assert color_calls == [(0, 8, 0)]
         assert adapter.lastTranscription == "next turn"
         queued = queue.poll()
         assert queued is not None and queued["text"] == "next turn"

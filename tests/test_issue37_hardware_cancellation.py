@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
@@ -187,7 +188,7 @@ async def test_pending_cancellation_before_speech_preserves_reply_state(
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda module: module.__name__)
-@pytest.mark.parametrize("error_kind", ("unknown", "busy"))
+@pytest.mark.parametrize("error_kind", ("unknown", "busy", "driver"))
 async def test_uncertain_led_requires_release_and_fresh_press(
     adapter: ModuleType, error_kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -204,6 +205,8 @@ async def test_uncertain_led_requires_release_and_fresh_press(
         if len(colors) == 1:
             if error_kind == "unknown":
                 raise ExecutionOutcomeUnknown("id", "led")
+            if error_kind == "driver":
+                raise OSError("LED disconnected")
             raise TransportError(TransportErrorCode.EXECUTION_OUTCOME_UNKNOWN, "busy")
 
     def capture(*args: Any, **kwargs: Any) -> dict[str, str]:
@@ -244,6 +247,131 @@ async def test_uncertain_led_requires_release_and_fresh_press(
             listener.cancel()
             await asyncio.gather(listener, return_exceptions=True)
         adapter._shutdown_runtime_audio_worker(worker)
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda module: module.__name__)
+async def test_cancel_while_speech_awaits_hardware_does_not_commit_reply(
+    adapter: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure_adapter(adapter, monkeypatch)
+    reset_default_hardware_executor()
+    executor = get_default_hardware_executor()
+    waiting = asyncio.Event()
+    speech: list[str] = []
+    original_say = adapter.MyFunctions.picoh_say
+
+    async def observe_speech(text: str) -> None:
+        waiting.set()
+        await original_say(text)
+
+    async def no_wait(*args: Any) -> None:
+        pass
+
+    monkeypatch.setattr(adapter, "picoh", SimpleNamespace(say=speech.append))
+    monkeypatch.setattr(adapter.MyFunctions, "baseCol", no_wait)
+    monkeypatch.setattr(adapter.MyFunctions, "picoh_wait", no_wait)
+    monkeypatch.setattr(adapter.MyFunctions, "picoh_say", observe_speech)
+    try:
+        async with executor._async_lock:
+            task = asyncio.create_task(adapter.MyFunctions.reply("cancelled"))
+            await asyncio.wait_for(waiting.wait(), 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert not speech
+        assert (adapter.priorReplyMessage, adapter.lastReplyMessage) == (
+            "earlier reply",
+            "previous reply",
+        )
+        await adapter.MyFunctions.reply("fresh")
+        assert speech == ["fresh"]
+        assert (adapter.priorReplyMessage, adapter.lastReplyMessage) == ("previous reply", "fresh")
+    finally:
+        reset_default_hardware_executor()
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda module: module.__name__)
+async def test_record_to_file_cancel_at_completed_led(
+    adapter: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    configure_adapter(adapter, monkeypatch)
+    reset_default_hardware_executor()
+    executor = get_default_hardware_executor()
+    loop = asyncio.get_running_loop()
+    reached = asyncio.Event()
+    release = threading.Event()
+    colors: list[tuple[int, ...]] = []
+    path = tmp_path / "completed.wav"
+
+    def before_notify(operation: Any) -> None:
+        loop.call_soon_threadsafe(reached.set)
+        release.wait(5)
+
+    def write_capture(filename: str, *_: Any) -> None:
+        Path(filename).write_bytes(b"completed")
+
+    monkeypatch.setattr(
+        adapter, "picoh", SimpleNamespace(setBaseColour=lambda *c: colors.append(c))
+    )
+    executor._before_completion_notify_hook = before_notify
+    if adapter is windows_buddy2:
+        call = adapter.MyFunctions.record_to_file(str(path), 2, [1, 2])
+    else:
+        monkeypatch.setattr(adapter, "_capture_to_path", write_capture)
+        call = adapter.MyFunctions.record_to_file(str(path))
+    task = asyncio.create_task(call)
+    try:
+        await asyncio.wait_for(reached.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 2)
+        assert path.read_bytes()
+        assert colors == [(0, 0, 5)]
+        assert not adapter.recording and not adapter.recorded
+    finally:
+        release.set()
+        reset_default_hardware_executor()
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda module: module.__name__)
+async def test_idle_poll_waits_for_shutdown(
+    adapter: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keyboard = configure_adapter(adapter, monkeypatch)
+    keyboard.pressed = False
+    waiting = asyncio.Event()
+
+    class ObservedStop(asyncio.Event):
+        async def wait(self) -> bool:
+            waiting.set()
+            return await super().wait()
+
+    stop = ObservedStop()
+    listener = asyncio.create_task(adapter.MyFunctions.listen(stop))
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert await keyboard.checked.get() is False
+    finally:
+        stop.set()
+        await asyncio.wait_for(listener, 2)
+    assert adapter.transcript_queue.poll() is None
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda module: module.__name__)
+async def test_stopped_capture_never_cues_led(
+    adapter: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    configure_adapter(adapter, monkeypatch)
+    stop = threading.Event()
+    stop.set()
+    colors = []
+
+    async def color(*rgb: int) -> None:
+        colors.append(rgb)
+
+    monkeypatch.setattr(adapter.MyFunctions, "baseCol", color)
+    await asyncio.wait_for(adapter.MyFunctions.listen(capture_stop=stop), 2)
+    assert not colors
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS, ids=lambda module: module.__name__)

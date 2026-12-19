@@ -33,3 +33,12 @@ def observe_motion_task(task: asyncio.Task[Any]) -> None:
             task.get_name(),
             exc_info=(type(error), error, error.__traceback__),
         )
+
+
+async def wait_for_next_poll(stop: asyncio.Event) -> None:
+    """Keep the keyboard polling cadence but wake immediately for shutdown."""
+    try:
+        async with asyncio.timeout(0.1):
+            await stop.wait()
+    except TimeoutError:
+        pass
