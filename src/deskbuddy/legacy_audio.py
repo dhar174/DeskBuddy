@@ -12,7 +12,7 @@ import tempfile
 import wave
 from array import array
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from pathlib import Path
 from sys import byteorder
 from threading import Event
@@ -197,23 +197,32 @@ async def submit_until_stopped(
     operation_task = asyncio.create_task(worker.submit(operation, stop=capture_stop))
     stop_task = asyncio.create_task(stop_event.wait())
     try:
-        done, _ = await asyncio.wait(
-            (operation_task, stop_task),
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if stop_task in done and stop_event.is_set():
+        try:
+            await asyncio.wait(
+                (operation_task, stop_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_event.is_set():
+                capture_stop.set()
+                operation_task.cancel()
+                await asyncio.gather(operation_task, return_exceptions=True)
+                return False, None
+            result = await operation_task
+        except asyncio.CancelledError:
             capture_stop.set()
             operation_task.cancel()
-            await asyncio.gather(operation_task, return_exceptions=True)
+            raise
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
+
+        if stop_event.is_set():
+            capture_stop.set()
             return False, None
-        return True, await operation_task
+        return True, result
     except asyncio.CancelledError:
         capture_stop.set()
         operation_task.cancel()
         await asyncio.gather(operation_task, return_exceptions=True)
         raise
-    finally:
-        if not stop_task.done():
-            stop_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await stop_task
