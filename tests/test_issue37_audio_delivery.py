@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 import buddy1
+from deskbuddy import legacy_worker
 from deskbuddy.legacy_audio import submit_until_stopped
 from deskbuddy.legacy_worker import LegacyWorker
 from transport.transcripts import TranscriptQueue
@@ -55,6 +56,52 @@ class GatedCapture:
         if not self.release.wait(10):
             raise AssertionError("capture was not released")
         return {"text": "abandoned transcript"}
+
+
+@pytest.mark.parametrize("use_default_executor", [False, True], ids=["thread", "executor"])
+@pytest.mark.parametrize("audio", [False, True], ids=["direct", "capture"])
+async def test_cancel_request_precedes_thread_entry(
+    use_default_executor: bool, audio: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = LegacyWorker("entry", use_default_executor=use_default_executor)
+    worker.start()
+    loop = asyncio.get_running_loop()
+    at_entry = asyncio.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    touched = threading.Event()
+    token = threading.Event()
+    original = legacy_worker._Operation.run
+
+    def gated(job: Any, operation: Any) -> None:
+        loop.call_soon_threadsafe(at_entry.set)
+        if not release.wait(5):
+            raise AssertionError("entry gate timed out")
+        original(job, operation)
+        finished.set()
+
+    monkeypatch.setattr(legacy_worker._Operation, "run", gated)
+    if audio:
+        call = submit_until_stopped(
+            worker, touched.set, stop_event=asyncio.Event(), capture_stop=token
+        )
+    else:
+        call = worker.submit(touched.set, stop=token)
+    caller = asyncio.create_task(call)
+    try:
+        await asyncio.wait_for(at_entry.wait(), 5)
+        assert caller.cancel()
+        # Let the worker race ahead of the event loop's cancellation handler.
+        release.set()
+        assert finished.wait(5)
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert token.is_set()
+        assert not touched.is_set()
+        assert await worker.submit(lambda: "fresh") == "fresh"
+    finally:
+        release.set()
+        worker.shutdown()
 
 
 def configure_listener(adapter: ModuleType, monkeypatch: pytest.MonkeyPatch) -> TranscriptQueue:
@@ -220,24 +267,125 @@ async def test_listener_runtime_stop_wins_concurrent_completion(
 
 
 @pytest.mark.parametrize("use_default_executor", [False, True], ids=["thread", "executor"])
+@pytest.mark.parametrize("fails", [False, True], ids=["success", "failure"])
 async def test_stop_arriving_during_waiter_cleanup_discards_result(
     use_default_executor: bool,
+    fails: bool,
 ) -> None:
     worker = LegacyWorker("cleanup-stop", use_default_executor=use_default_executor)
     worker.start()
     stop = StopOnWaiterCleanup()
     capture_stop = threading.Event()
+
+    def complete() -> str:
+        if fails:
+            raise RuntimeError("capture failed during shutdown")
+        return "completed"
+
     try:
         result = await asyncio.wait_for(
-            submit_until_stopped(
-                worker, lambda: "completed", stop_event=stop, capture_stop=capture_stop
-            ),
+            submit_until_stopped(worker, complete, stop_event=stop, capture_stop=capture_stop),
             5,
         )
         assert result == (False, None)
         assert capture_stop.is_set()
         assert await asyncio.wait_for(worker.submit(lambda: "fresh"), 5) == "fresh"
     finally:
+        worker.shutdown()
+
+
+@pytest.mark.parametrize("use_default_executor", [False, True], ids=["thread", "executor"])
+async def test_stopped_attempt_never_submits_and_live_errors_propagate(
+    use_default_executor: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = LegacyWorker("stopped-at-entry", use_default_executor=use_default_executor)
+    worker.start()
+    stop = asyncio.Event()
+    token = threading.Event()
+    submitted = []
+    submit = worker.submit
+
+    async def observe(*args: Any, **kwargs: Any) -> Any:
+        submitted.append(True)
+        return await submit(*args, **kwargs)
+
+    def fail() -> None:
+        raise RuntimeError("live failure")
+
+    monkeypatch.setattr(worker, "submit", observe)
+    try:
+        stop.set()
+        assert await submit_until_stopped(worker, fail, stop_event=stop, capture_stop=token) == (
+            False,
+            None,
+        )
+        assert token.is_set() and not submitted
+        stop.clear()
+        assert await submit_until_stopped(worker, fail, stop_event=stop, capture_stop=token) == (
+            False,
+            None,
+        )
+        assert not submitted
+        token.clear()
+        with pytest.raises(RuntimeError, match="live failure"):
+            await submit_until_stopped(worker, fail, stop_event=stop, capture_stop=token)
+        assert submitted == [True]
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.parametrize("use_default_executor", [False, True], ids=["thread", "executor"])
+@pytest.mark.parametrize("cancel_parent", [False, True], ids=["stop", "cancel"])
+async def test_stop_at_queued_capture_admission_prevents_launch(
+    use_default_executor: bool, cancel_parent: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker = LegacyWorker("queued-stop", use_default_executor=use_default_executor)
+    worker.start()
+    first = GatedCapture()
+    owner = asyncio.create_task(worker.submit(first))
+    stop = asyncio.Event()
+    token = threading.Event()
+    waiting = asyncio.Event()
+    launched = []
+    launch = worker._launch
+    complete = worker._complete
+    submit = worker.submit
+
+    async def observe_admission(*args: Any, **kwargs: Any) -> Any:
+        waiting.set()
+        return await submit(*args, **kwargs)
+
+    def stop_on_release(job: Any) -> None:
+        complete(job)
+        if cancel_parent:
+            queued.cancel()
+        else:
+            stop.set()
+
+    def record_launch(*args: Any) -> None:
+        launched.append(True)
+        launch(*args)
+
+    try:
+        await asyncio.wait_for(first.entered.wait(), 5)
+        monkeypatch.setattr(worker, "_complete", stop_on_release)
+        monkeypatch.setattr(worker, "_launch", record_launch)
+        monkeypatch.setattr(worker, "submit", observe_admission)
+        queued = asyncio.create_task(
+            submit_until_stopped(worker, lambda: "stale", stop_event=stop, capture_stop=token)
+        )
+        await asyncio.wait_for(waiting.wait(), 5)
+        first.release.set()
+        await asyncio.wait_for(owner, 5)
+        if cancel_parent:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(queued, 5)
+        else:
+            assert await asyncio.wait_for(queued, 5) == (False, None)
+        assert token.is_set() and not launched
+        assert await worker.submit(lambda: "fresh") == "fresh"
+    finally:
+        first.release.set()
         worker.shutdown()
 
 

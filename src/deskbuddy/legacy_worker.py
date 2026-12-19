@@ -20,12 +20,35 @@ class WorkerClosedError(RuntimeError):
     """The owner stopped accepting work or abandoned its result during shutdown."""
 
 
+class _Delivery(asyncio.Future[None]):
+    """Forward Task.cancel() to the thread before the awaiting coroutine resumes."""
+
+    def __init__(self, result: Future[Any]) -> None:
+        super().__init__()
+        self._result_future = result
+
+    def cancel(self, msg: Any = None) -> bool:
+        if self.done():
+            return False
+        # Future.cancel() and set_running_or_notify_cancel() share the entry lock.
+        # Once running, the callable retains ownership until it actually returns.
+        self._result_future.cancel()
+        return super().cancel(msg)
+
+    def wake(self) -> None:
+        if not self.done():
+            self.set_result(None)
+
+
 @dataclass(eq=False)
 class _Operation(Generic[T]):
     stop: Event | None
     result: Future[T] = field(default_factory=Future)
-    ready: asyncio.Event = field(default_factory=asyncio.Event)
+    ready: _Delivery = field(init=False)
     abandoned: bool = False
+
+    def __post_init__(self) -> None:
+        self.ready = _Delivery(self.result)
 
     def run(self, operation: Callable[[], T]) -> None:
         # This is the atomic handoff between asyncio cancellation and worker entry.
@@ -98,7 +121,13 @@ class LegacyWorker:
             raise RuntimeError(f"{self._name} must be started on this event loop")
         return loop
 
-    async def submit(self, operation: Callable[[], T], *, stop: Event | None = None) -> T:
+    async def submit(
+        self,
+        operation: Callable[[], T],
+        *,
+        stop: Event | None = None,
+        check_admission: Callable[[], None] | None = None,
+    ) -> T:
         """Run a callable off-loop; cancellation abandons delivery, not ownership."""
         loop = self._require_open()
         if self.abandoned or self._waiting is not None:
@@ -113,6 +142,10 @@ class LegacyWorker:
                 self._waiting = None
             self._require_open()
 
+        # A queued caller may have lost eligibility while another job ran.
+        # Check on the owning loop before handing anything to the executor.
+        if check_admission is not None:
+            check_admission()
         job: _Operation[T] = _Operation(stop)
         self._active = job
 
@@ -128,7 +161,7 @@ class LegacyWorker:
         job.result.add_done_callback(notify)
         self._launch(job, operation)
         try:
-            await job.ready.wait()
+            await job.ready
         except asyncio.CancelledError:
             job.abandon()
             raise
@@ -159,7 +192,7 @@ class LegacyWorker:
             self._active = None
             if self._waiting is not None:
                 self._waiting.set()
-        job.ready.set()
+        job.ready.wake()
 
     def shutdown(self) -> None:
         """Close admission and wake callers while retaining any running operation."""
@@ -177,7 +210,7 @@ class LegacyWorker:
                 if self._waiting is not None:
                     self._waiting.set()
                 if active is not None:
-                    active.ready.set()
+                    active.ready.wake()
         finally:
             if self._executor is not None:
                 self._executor.shutdown(wait=False, cancel_futures=True)

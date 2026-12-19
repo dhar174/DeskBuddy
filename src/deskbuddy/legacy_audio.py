@@ -238,35 +238,43 @@ async def submit_until_stopped(
     capture_stop: Event | CaptureStopToken,
 ) -> tuple[bool, Any]:
     """Await audio work while allowing the loop to stop before it finishes."""
-    operation_task = asyncio.create_task(worker.submit(operation, stop=capture_stop))
-    stop_task = asyncio.create_task(stop_event.wait())
+
+    def stopped() -> bool:
+        return stop_event.is_set() or capture_stop.is_set()
+
+    def check_admission() -> None:
+        if stopped():
+            raise CaptureStopped("capture stopped before admission")
+
+    if stopped():
+        capture_stop.set()
+        return False, None
+
+    operation_task = asyncio.create_task(
+        worker.submit(operation, stop=capture_stop, check_admission=check_admission)
+    )
+
+    async def stop_on_shutdown() -> None:
+        await stop_event.wait()
+        capture_stop.set()
+        operation_task.cancel()
+
+    stop_task = asyncio.create_task(stop_on_shutdown())
     try:
         try:
-            await asyncio.wait(
-                (operation_task, stop_task),
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if stop_event.is_set():
-                capture_stop.set()
-                operation_task.cancel()
-                await asyncio.gather(operation_task, return_exceptions=True)
-                return False, None
-            result = await operation_task
-        except asyncio.CancelledError:
-            capture_stop.set()
-            operation_task.cancel()
-            raise
+            # gather forwards parent cancellation immediately to the worker's
+            # delivery future. A shutdown-initiated child cancellation is collected.
+            await asyncio.gather(operation_task, return_exceptions=True)
         finally:
             if not stop_task.done():
                 stop_task.cancel()
             await asyncio.gather(stop_task, return_exceptions=True)
 
-        if stop_event.is_set():
+        # Resolve both success and failure only after the stop waiter is collected.
+        if stopped():
             capture_stop.set()
             return False, None
-        return True, result
+        return True, operation_task.result()
     except asyncio.CancelledError:
         capture_stop.set()
-        operation_task.cancel()
-        await asyncio.gather(operation_task, return_exceptions=True)
         raise
