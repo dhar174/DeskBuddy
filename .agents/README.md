@@ -49,3 +49,11 @@ These skills are automatically discovered and progressively loaded by **Google A
 ## Progressive Disclosure
 
 Each skill directory contains a `SKILL.md` file equipped with standardized YAML frontmatter (`name` and `description`). Antigravity scans these descriptions at startup and only injects the full skill instructions when relevant to a specific user request or task.
+
+---
+
+## Portability & Mirrored Rules Notes
+
+- **Host-specific configs preserved**: `.agents/hooks.json` (`mem0ry4ai` hooks) and `.agents/mcp_config.json` (`aas-core`, `archcore`) contain author-local Windows executable and project paths (`C:\Users\darf3\...`, `D:\projects\DeskBuddy`, `C:\Windows\System32\cmd.exe`). They are kept intact to avoid breaking existing local Windows setups; contributors on Linux, macOS, or cloud VMs should configure equivalent local overrides rather than relying on those paths.
+- **Mirrored rules directories**: `.agent/rules/` and `.agents/rules/` are intentionally mirrored for compatibility across Antigravity layout conventions. Keep both copies in sync when updating rules; only relative links to subagent files inside `team-coordination.md` differ (`../../.agents/agents/...` vs `../agents/...`).
+- **Repeatable cloud setup**: `.agents/environment.json` (added in PR #43) defines the portable, repo-scoped `uv` install command matching CPU Gate 1 in `.github/workflows/ci.yml`, separate from host-specific hooks and MCP configs.
