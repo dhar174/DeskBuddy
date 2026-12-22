@@ -66,9 +66,13 @@ from deskbuddy.legacy_audio import (
 )
 from deskbuddy.legacy_worker import LegacyWorker, WorkerBusyError, WorkerClosedError
 from deskbuddy.legacy_robot import (
+    MotionUnavailable,
     motion_stopped,
+    move_if_available,
     observe_motion_task,
     raise_if_cancelled,
+    runtime_signal_handler,
+    wait_for_motion,
     wait_for_next_poll,
 )
 
@@ -134,19 +138,28 @@ def _audio_worker_for_call(
     supplied: LegacyWorker | None,
 ) -> tuple[LegacyWorker, bool]:
     global _shared_audio_worker, _shared_audio_users, _shared_audio_worker_owned
+    current = _shared_audio_worker
+    replaceable = current is None or current.can_replace or (
+        _shared_audio_users == 0 and not current.busy
+    )
     if supplied is not None:
-        supplied.start()
-        if _shared_audio_worker is None or _shared_audio_worker.can_replace:
-            _shared_audio_worker = supplied
-            _shared_audio_worker_owned = False
-        elif _shared_audio_worker is not supplied:
+        if current is not supplied and not replaceable:
             raise WorkerBusyError("another audio worker owns this adapter")
-        return supplied, False
-    if _shared_audio_worker is None or _shared_audio_worker.can_replace:
-        _shared_audio_worker = LegacyWorker("deskbuddy-windows-buddy2-audio")
+        supplied.start()
+        if current is not supplied:
+            _shared_audio_worker = supplied
+            _shared_audio_users = 0
+            _shared_audio_worker_owned = False
+        worker = supplied
+    elif replaceable:
+        worker = LegacyWorker("deskbuddy-windows-buddy2-audio")
+        worker.start()
+        _shared_audio_worker = worker
+        _shared_audio_users = 0
         _shared_audio_worker_owned = True
-    worker = _shared_audio_worker
-    worker.start()
+    else:
+        worker = current
+        worker.start()
     _shared_audio_users += 1
     return worker, True
 
@@ -156,30 +169,36 @@ def _release_audio_worker(worker: LegacyWorker, leased: bool) -> None:
     if not leased or _shared_audio_worker is not worker:
         return
     _shared_audio_users = max(0, _shared_audio_users - 1)
-    if _shared_audio_users == 0 and _shared_audio_worker_owned:
-        worker.shutdown()
-        if worker.can_replace:
+    if _shared_audio_users == 0:
+        if _shared_audio_worker_owned:
+            worker.shutdown()
+        if not worker.busy:
             _shared_audio_worker = None
             _shared_audio_worker_owned = False
 
 
 def _bind_runtime_audio_worker(worker: LegacyWorker) -> None:
     global _shared_audio_worker, _shared_audio_users, _shared_audio_worker_owned
-    if _shared_audio_worker is not None and not _shared_audio_worker.can_replace:
-        if _shared_audio_worker is not worker:
+    current = _shared_audio_worker
+    if current is not worker:
+        if current is not None and not current.can_replace and (
+            _shared_audio_users != 0 or current.busy
+        ):
             raise WorkerBusyError("another audio worker owns this adapter")
-    _shared_audio_worker = worker
-    _shared_audio_users = 0
+        _shared_audio_worker = worker
+        _shared_audio_users = 0
+    _shared_audio_users += 1
     _shared_audio_worker_owned = False
 
 
 def _shutdown_runtime_audio_worker(worker: LegacyWorker) -> None:
     global _shared_audio_worker, _shared_audio_users, _shared_audio_worker_owned
     worker.shutdown()
-    if _shared_audio_worker is worker and worker.can_replace:
-        _shared_audio_worker = None
-        _shared_audio_users = 0
-        _shared_audio_worker_owned = False
+    if _shared_audio_worker is worker:
+        _shared_audio_users = max(0, _shared_audio_users - 1)
+        if _shared_audio_users == 0 and worker.can_replace:
+            _shared_audio_worker = None
+            _shared_audio_worker_owned = False
 
 
 def _capture_operation(stop: CaptureStopToken | threading.Event, silence_chunks: int) -> Any:
@@ -230,86 +249,95 @@ class MyFunctions:
             return "No transcription"
 
     async def blinkLids(stop_event: asyncio.Event | None = None):
-        global blinking
-
         if stop_event is None:
             stop_event = _runtime_stop_event
-        while stop_event is None or not stop_event.is_set():
-            # for i in range(10):
-            #     await asyncio.sleep(1)
+        while not motion_stopped(stop_event):
             if blinking:
-                for x in range(10, 0, -1):
-                    if motion_stopped(stop_event):
+                try:
+                    for positions in (range(10, 0, -1), range(0, 10)):
+                        for position in positions:
+                            if motion_stopped(stop_event):
+                                return
+                            await move_if_available(
+                                run_hardware_op, picoh.move, getattr(picoh, "LIDBLINK", 3), position
+                            )
+                            if motion_stopped(stop_event) or await wait_for_motion(stop_event, 0.01):
+                                return
+                except MotionUnavailable:
+                    pass
+                else:
+                    if await wait_for_motion(stop_event, random() * 6):
                         return
-                    await run_hardware_op(picoh.move, getattr(picoh, "LIDBLINK", 3), x)
-                    if motion_stopped(stop_event):
-                        return
-                    await asyncio.sleep(0.01)
-
-                for x in range(0, 10):
-                    if motion_stopped(stop_event):
-                        return
-                    await run_hardware_op(picoh.move, getattr(picoh, "LIDBLINK", 3), x)
-                    if motion_stopped(stop_event):
-                        return
-                    await asyncio.sleep(0.01)
-
-                await asyncio.sleep(random() * 6)
-            await asyncio.sleep(0.1)
+            if await wait_for_motion(stop_event, 0.1):
+                return
 
     async def randomLook(stop_event: asyncio.Event | None = None):
-        global moving
         if stop_event is None:
             stop_event = _runtime_stop_event
-        while stop_event is None or not stop_event.is_set():
-            # for i in range(10):
-            #     await asyncio.sleep(1)
+        while not motion_stopped(stop_event):
             if moving:
-                if motion_stopped(stop_event):
-                    return
-                await run_hardware_op(picoh.move, getattr(picoh, "EYETILT", 6), randint(2, 8))
-                if motion_stopped(stop_event):
-                    return
-                await run_hardware_op(picoh.move, getattr(picoh, "EYETURN", 2), randint(2, 8))
-                if motion_stopped(stop_event):
-                    return
-
-                await asyncio.sleep(random() * 5)
-            await asyncio.sleep(0.1)
+                try:
+                    if motion_stopped(stop_event):
+                        return
+                    await move_if_available(
+                        run_hardware_op, picoh.move, getattr(picoh, "EYETILT", 6), randint(2, 8)
+                    )
+                    if motion_stopped(stop_event):
+                        return
+                    await move_if_available(
+                        run_hardware_op, picoh.move, getattr(picoh, "EYETURN", 2), randint(2, 8)
+                    )
+                    if motion_stopped(stop_event):
+                        return
+                except MotionUnavailable:
+                    pass
+                else:
+                    if await wait_for_motion(stop_event, random() * 5):
+                        return
+            if await wait_for_motion(stop_event, 0.1):
+                return
 
     async def randomTurn(stop_event: asyncio.Event | None = None):
-        global moving
         if stop_event is None:
             stop_event = _runtime_stop_event
-        while stop_event is None or not stop_event.is_set():
-            # for i in range(10):
-            # await asyncio.sleep(1)
+        while not motion_stopped(stop_event):
             if moving:
-                if motion_stopped(stop_event):
-                    return
-                await run_hardware_op(picoh.move, getattr(picoh, "HEADTURN", 1), randint(3, 7))
-                if motion_stopped(stop_event):
-                    return
-
-                await asyncio.sleep(random() * 4)
-            await asyncio.sleep(0.1)
+                try:
+                    if motion_stopped(stop_event):
+                        return
+                    await move_if_available(
+                        run_hardware_op, picoh.move, getattr(picoh, "HEADTURN", 1), randint(3, 7)
+                    )
+                    if motion_stopped(stop_event):
+                        return
+                except MotionUnavailable:
+                    pass
+                else:
+                    if await wait_for_motion(stop_event, random() * 4):
+                        return
+            if await wait_for_motion(stop_event, 0.1):
+                return
 
     async def randomNod(stop_event: asyncio.Event | None = None):
-        global moving
         if stop_event is None:
             stop_event = _runtime_stop_event
-        while stop_event is None or not stop_event.is_set():
-            # for i in range(10):
-            #     await asyncio.sleep(1)
+        while not motion_stopped(stop_event):
             if moving:
-                if motion_stopped(stop_event):
-                    return
-                await run_hardware_op(picoh.move, getattr(picoh, "HEADNOD", 0), randint(4, 7))
-                if motion_stopped(stop_event):
-                    return
-
-                await asyncio.sleep(random() * 4)
-            await asyncio.sleep(0.1)
+                try:
+                    if motion_stopped(stop_event):
+                        return
+                    await move_if_available(
+                        run_hardware_op, picoh.move, getattr(picoh, "HEADNOD", 0), randint(4, 7)
+                    )
+                    if motion_stopped(stop_event):
+                        return
+                except MotionUnavailable:
+                    pass
+                else:
+                    if await wait_for_motion(stop_event, random() * 4):
+                        return
+            if await wait_for_motion(stop_event, 0.1):
+                return
 
     async def baseCol(r, g, b):
         await run_hardware_op(picoh.setBaseColour, r, g, b)
@@ -375,6 +403,9 @@ class MyFunctions:
             await MyFunctions.picoh_say(text)
             priorReplyMessage = lastReplyMessage
             lastReplyMessage = text
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                return
             await MyFunctions.picoh_wait(0.1)
         return
 
@@ -452,7 +483,6 @@ class MyFunctions:
                                 break
                             waiting_for_reply = False
                         else:
-                            release_required = False
                             result = captured
                             recorded = True
                             await MyFunctions.picoh_wait(0.25)
@@ -464,6 +494,15 @@ class MyFunctions:
                                 waiting_for_reply = False
                                 continue
                             raise_if_cancelled()
+                            await MyFunctions.baseCol(0, 0, 5)
+                            raise_if_cancelled()
+                            if stop.is_set() or capture_token.is_set() or audio_stop.is_set():
+                                recorded = False
+                                result = None
+                                if stop.is_set() or audio_stop.is_set():
+                                    break
+                                continue
+                            release_required = False
                             transcript_text = (
                                 captured.get("text") if isinstance(captured, dict) else None
                             )
@@ -478,8 +517,6 @@ class MyFunctions:
                                 recorded = False
                                 recording = False
                                 result = None
-                                if not stop.is_set():
-                                    await MyFunctions.baseCol(0, 0, 5)
                             waiting_for_reply = False
                 except asyncio.CancelledError:
                     audio_stop.set()
@@ -498,7 +535,11 @@ class MyFunctions:
                         release_required = True
                     if stop.is_set() or audio_stop.is_set():
                         break
-                except (CaptureStopped, WorkerBusyError, WorkerClosedError) as exc:
+                except WorkerClosedError as exc:
+                    raise_if_cancelled()
+                    print(f"Audio worker closed: {exc}")
+                    break
+                except (CaptureStopped, WorkerBusyError) as exc:
                     raise_if_cancelled()
                     print(f"Audio turn unavailable: {exc}")
                     if isinstance(exc, WorkerBusyError):
@@ -594,11 +635,10 @@ class MyFunctions:
 
     async def record_to_file(path, sample_width, data):
         """Write signed PCM to the path expected by the retained COM method."""
-        global recording, recorded
+        global recording
         worker, owns_worker = _audio_worker_for_call(None)
         stop = threading.Event()
         recording = True
-        recorded = False
         try:
             await worker.submit(
                 lambda: write_wav(path, sample_width, array("h", data), rate=RATE),
@@ -606,14 +646,14 @@ class MyFunctions:
             )
         except Exception as exc:
             print(f"Error saving the file: {exc}")
-            recorded = False
             raise
         finally:
             recording = False
             _release_audio_worker(worker, owns_worker)
-        await MyFunctions.baseCol(0, 0, 5)
         raise_if_cancelled()
-        recorded = True
+        if _runtime_stop_event is None or not _runtime_stop_event.is_set():
+            await MyFunctions.baseCol(0, 0, 5)
+            raise_if_cancelled()
         print("Recording stopped")
         return None
 
@@ -759,7 +799,7 @@ def _install_runtime_sigint(
     except (NotImplementedError, OSError, RuntimeError):
         try:
             previous = signal.getsignal(signal.SIGINT)
-            signal.signal(signal.SIGINT, signal_handler)
+            signal.signal(signal.SIGINT, runtime_signal_handler(loop, stop))
             return None, previous
         except (OSError, ValueError):
             return None, None
@@ -784,7 +824,7 @@ async def main(
     stop_event: asyncio.Event | None = None,
 ) -> None:
     """Own server, listener, motion tasks, and the bounded audio worker."""
-    global _runtime_stop_event, blinking, moving
+    global _runtime_stop_event, blinking, moving, listening
     stop = stop_event if stop_event is not None else asyncio.Event()
     previous_stop = _runtime_stop_event
     _runtime_stop_event = stop
@@ -802,31 +842,35 @@ async def main(
             return
         blinking = True
         moving = True
+        listening = True
         if _USING_MOCK_PICOH and not _ALLOW_MOCK:
             raise RuntimeError("Running with MockPicoh is not permitted in production mode.")
-        if globals().get("firstLoop", False):
-            await run_hardware_op(picoh.reset)
-            raise_if_cancelled()
-            if stop.is_set():
-                return
-            await asyncio.sleep(1)
-            raise_if_cancelled()
-            if stop.is_set():
-                return
-            await run_hardware_op(picoh.setEyeBrightness, 1)
-            raise_if_cancelled()
-            if stop.is_set():
-                return
-            await run_hardware_op(picoh.setEyeShape, defaultEyeshape)
-            raise_if_cancelled()
-            if stop.is_set():
-                return
+        try:
+            if globals().get("firstLoop", False):
+                await run_hardware_op(picoh.reset)
+                raise_if_cancelled()
+                if stop.is_set() or await wait_for_motion(stop, 1):
+                    return
+                await run_hardware_op(picoh.setEyeBrightness, 1)
+                raise_if_cancelled()
+                if stop.is_set():
+                    return
+                await run_hardware_op(picoh.setEyeShape, defaultEyeshape)
+                raise_if_cancelled()
+                if stop.is_set():
+                    return
 
-        await run_hardware_op(
-            picoh.say,
-            "Hello my name is Cooper. Cooper stands for Conversational Office Organizer and Personal Entertainment Robot. Please give me a few moments to start up.",
-        )
-        raise_if_cancelled()
+            await run_hardware_op(
+                picoh.say,
+                "Hello my name is Cooper. Cooper stands for Conversational Office Organizer and Personal Entertainment Robot. Please give me a few moments to start up.",
+            )
+            raise_if_cancelled()
+        except Exception as exc:
+            raise_if_cancelled()
+            print(f"Hardware initialization failed or running in headless/mock mode: {exc}")
+            blinking = False
+            moving = False
+            listening = False
         if stop.is_set():
             return
         print("Starting up...")

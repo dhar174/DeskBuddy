@@ -66,9 +66,13 @@ from deskbuddy.legacy_audio import (
 )
 from deskbuddy.legacy_worker import LegacyWorker, WorkerBusyError, WorkerClosedError
 from deskbuddy.legacy_robot import (
+    MotionUnavailable,
     motion_stopped,
+    move_if_available,
     observe_motion_task,
     raise_if_cancelled,
+    runtime_signal_handler,
+    wait_for_motion,
     wait_for_next_poll,
 )
 
@@ -133,19 +137,28 @@ def _audio_worker_for_call(
     supplied: LegacyWorker | None,
 ) -> tuple[LegacyWorker, bool]:
     global _shared_audio_worker, _shared_audio_users, _shared_audio_worker_owned
+    current = _shared_audio_worker
+    replaceable = current is None or current.can_replace or (
+        _shared_audio_users == 0 and not current.busy
+    )
     if supplied is not None:
-        supplied.start()
-        if _shared_audio_worker is None or _shared_audio_worker.can_replace:
-            _shared_audio_worker = supplied
-            _shared_audio_worker_owned = False
-        elif _shared_audio_worker is not supplied:
+        if current is not supplied and not replaceable:
             raise WorkerBusyError("another audio worker owns this adapter")
-        return supplied, False
-    if _shared_audio_worker is None or _shared_audio_worker.can_replace:
-        _shared_audio_worker = LegacyWorker("deskbuddy-windows-buddy1-audio")
+        supplied.start()
+        if current is not supplied:
+            _shared_audio_worker = supplied
+            _shared_audio_users = 0
+            _shared_audio_worker_owned = False
+        worker = supplied
+    elif replaceable:
+        worker = LegacyWorker("deskbuddy-windows-buddy1-audio")
+        worker.start()
+        _shared_audio_worker = worker
+        _shared_audio_users = 0
         _shared_audio_worker_owned = True
-    worker = _shared_audio_worker
-    worker.start()
+    else:
+        worker = current
+        worker.start()
     _shared_audio_users += 1
     return worker, True
 
@@ -155,30 +168,36 @@ def _release_audio_worker(worker: LegacyWorker, leased: bool) -> None:
     if not leased or _shared_audio_worker is not worker:
         return
     _shared_audio_users = max(0, _shared_audio_users - 1)
-    if _shared_audio_users == 0 and _shared_audio_worker_owned:
-        worker.shutdown()
-        if worker.can_replace:
+    if _shared_audio_users == 0:
+        if _shared_audio_worker_owned:
+            worker.shutdown()
+        if not worker.busy:
             _shared_audio_worker = None
             _shared_audio_worker_owned = False
 
 
 def _bind_runtime_audio_worker(worker: LegacyWorker) -> None:
     global _shared_audio_worker, _shared_audio_users, _shared_audio_worker_owned
-    if _shared_audio_worker is not None and not _shared_audio_worker.can_replace:
-        if _shared_audio_worker is not worker:
+    current = _shared_audio_worker
+    if current is not worker:
+        if current is not None and not current.can_replace and (
+            _shared_audio_users != 0 or current.busy
+        ):
             raise WorkerBusyError("another audio worker owns this adapter")
-    _shared_audio_worker = worker
-    _shared_audio_users = 0
+        _shared_audio_worker = worker
+        _shared_audio_users = 0
+    _shared_audio_users += 1
     _shared_audio_worker_owned = False
 
 
 def _shutdown_runtime_audio_worker(worker: LegacyWorker) -> None:
     global _shared_audio_worker, _shared_audio_users, _shared_audio_worker_owned
     worker.shutdown()
-    if _shared_audio_worker is worker and worker.can_replace:
-        _shared_audio_worker = None
-        _shared_audio_users = 0
-        _shared_audio_worker_owned = False
+    if _shared_audio_worker is worker:
+        _shared_audio_users = max(0, _shared_audio_users - 1)
+        if _shared_audio_users == 0 and worker.can_replace:
+            _shared_audio_worker = None
+            _shared_audio_worker_owned = False
 
 
 def _capture_operation(
@@ -233,98 +252,107 @@ class MyFunctions:
             return "No transcription"
 
     async def blinkLids():
-        global blinking
-
-        # While True - Loop forever.
-        while True:
-            if listening:
-                await asyncio.sleep(1)
-            for i in range(10):
-                await asyncio.sleep(1)
+        stop_event = _runtime_stop_event
+        while not motion_stopped(stop_event):
+            if listening and await wait_for_motion(stop_event, 1):
+                return
+            if await wait_for_motion(stop_event, 10):
+                return
             if blinking:
-                # for the numbers 10 to 0 set the lidblink position.
-                for x in range(10, 0, -1):
-                    if motion_stopped(_runtime_stop_event):
+                try:
+                    for positions in (range(10, 0, -1), range(0, 10)):
+                        for position in positions:
+                            if motion_stopped(stop_event):
+                                return
+                            await move_if_available(
+                                run_hardware_sync, picoh.move, getattr(picoh, "LIDBLINK", 3), position
+                            )
+                            if motion_stopped(stop_event) or await wait_for_motion(stop_event, 0.01):
+                                return
+                except MotionUnavailable:
+                    pass
+                else:
+                    if await wait_for_motion(stop_event, random() * 6):
                         return
-                    await run_hardware_sync(picoh.move, getattr(picoh, "LIDBLINK", 3), x)
-                    if motion_stopped(_runtime_stop_event):
-                        return
-                    await asyncio.sleep(0.01)
-
-                # for the numbers 0 to 10 set the lidblink position.
-                for x in range(0, 10):
-                    if motion_stopped(_runtime_stop_event):
-                        return
-                    await run_hardware_sync(picoh.move, getattr(picoh, "LIDBLINK", 3), x)
-                    if motion_stopped(_runtime_stop_event):
-                        return
-                    await asyncio.sleep(0.01)
-
-                # wait for a random amount of time for realistic blinking
-                await asyncio.sleep(random() * 6)
-            await asyncio.sleep(0.1)
+            if await wait_for_motion(stop_event, 0.1):
+                return
 
     async def randomLook():
-        global moving
-        while True:
-            if listening:
-                await asyncio.sleep(1)
-            for i in range(10):
-                await asyncio.sleep(1)
-            # if moving is True.
+        stop_event = _runtime_stop_event
+        while not motion_stopped(stop_event):
+            if listening and await wait_for_motion(stop_event, 1):
+                return
+            if await wait_for_motion(stop_event, 10):
+                return
             if moving:
-                # Look in a random direction.
-                if motion_stopped(_runtime_stop_event):
-                    return
-                await run_hardware_sync(picoh.move, getattr(picoh, "EYETILT", 6), randint(2, 8))
-                if motion_stopped(_runtime_stop_event):
-                    return
-                await run_hardware_sync(picoh.move, getattr(picoh, "EYETURN", 2), randint(2, 8))
-                if motion_stopped(_runtime_stop_event):
-                    return
-
-                # Wait for between 0 and 5 seconds.
-                await asyncio.sleep(random() * 5)
-            await asyncio.sleep(0.1)
+                try:
+                    if motion_stopped(stop_event):
+                        return
+                    await move_if_available(
+                        run_hardware_sync, picoh.move, getattr(picoh, "EYETILT", 6), randint(2, 8)
+                    )
+                    if motion_stopped(stop_event):
+                        return
+                    await move_if_available(
+                        run_hardware_sync, picoh.move, getattr(picoh, "EYETURN", 2), randint(2, 8)
+                    )
+                    if motion_stopped(stop_event):
+                        return
+                except MotionUnavailable:
+                    pass
+                else:
+                    if await wait_for_motion(stop_event, random() * 5):
+                        return
+            if await wait_for_motion(stop_event, 0.1):
+                return
 
     async def randomTurn():
-        global moving
-        while True:
-            if listening:
-                await asyncio.sleep(1)
-            for i in range(10):
-                await asyncio.sleep(1)
+        stop_event = _runtime_stop_event
+        while not motion_stopped(stop_event):
+            if listening and await wait_for_motion(stop_event, 1):
+                return
+            if await wait_for_motion(stop_event, 10):
+                return
             if moving:
-                # Move Picoh's HEADTURN motor to a random position between 3 and 7.
-                if motion_stopped(_runtime_stop_event):
-                    return
-                await run_hardware_sync(picoh.move, getattr(picoh, "HEADTURN", 1), randint(3, 7))
-                if motion_stopped(_runtime_stop_event):
-                    return
-
-                # wait for a random amount of time before moving again.
-                await asyncio.sleep(random() * 4)
-            await asyncio.sleep(0.1)
+                try:
+                    if motion_stopped(stop_event):
+                        return
+                    await move_if_available(
+                        run_hardware_sync, picoh.move, getattr(picoh, "HEADTURN", 1), randint(3, 7)
+                    )
+                    if motion_stopped(stop_event):
+                        return
+                except MotionUnavailable:
+                    pass
+                else:
+                    if await wait_for_motion(stop_event, random() * 4):
+                        return
+            if await wait_for_motion(stop_event, 0.1):
+                return
 
     async def randomNod():
-        global moving
-        while True:
-            if listening:
-                await asyncio.sleep(1)
-            for i in range(10):
-                await asyncio.sleep(1)
+        stop_event = _runtime_stop_event
+        while not motion_stopped(stop_event):
+            if listening and await wait_for_motion(stop_event, 1):
+                return
+            if await wait_for_motion(stop_event, 10):
+                return
             if moving:
-
-                # Move Picoh's HEADNOD motor to a random position between 4 and 7.
-                if motion_stopped(_runtime_stop_event):
-                    return
-                await run_hardware_sync(picoh.move, getattr(picoh, "HEADNOD", 0), randint(4, 7))
-                if motion_stopped(_runtime_stop_event):
-                    return
-
-                # wait for a random amount of time before moving again.
-                await asyncio.sleep(random() * 4)
-            await asyncio.sleep(0.1)
+                try:
+                    if motion_stopped(stop_event):
+                        return
+                    await move_if_available(
+                        run_hardware_sync, picoh.move, getattr(picoh, "HEADNOD", 0), randint(4, 7)
+                    )
+                    if motion_stopped(stop_event):
+                        return
+                except MotionUnavailable:
+                    pass
+                else:
+                    if await wait_for_motion(stop_event, random() * 4):
+                        return
+            if await wait_for_motion(stop_event, 0.1):
+                return
 
     async def baseCol(r, g, b):
         # Set the base to rgb values between 0 and 10.
@@ -391,6 +419,9 @@ class MyFunctions:
             await MyFunctions.picoh_say(text)
             priorReplyMessage = lastReplyMessage
             lastReplyMessage = text
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                return
             await MyFunctions.picoh_wait(0.1)
         return
 
@@ -462,11 +493,10 @@ class MyFunctions:
 
     async def record_to_file(path: str):
         """Capture a recording and write it to the requested legacy path."""
-        global recording, recorded
+        global recording
         stop = threading.Event()
         worker, owns_worker = _audio_worker_for_call(None)
         recording = True
-        recorded = False
         try:
             result = await worker.submit(
                 lambda: _capture_to_path(path, stop, 30),
@@ -475,14 +505,14 @@ class MyFunctions:
         except Exception as exc:
             print(f"Recording failed: {exc}")
             recording = False
-            recorded = False
             raise
         finally:
             recording = False
             _release_audio_worker(worker, owns_worker)
-        await MyFunctions.baseCol(0, 0, 5)
         raise_if_cancelled()
-        recorded = True
+        if _runtime_stop_event is None or not _runtime_stop_event.is_set():
+            await MyFunctions.baseCol(0, 0, 5)
+            raise_if_cancelled()
         print("Recording stopped")
         return result
 
@@ -550,7 +580,6 @@ class MyFunctions:
                             if stop.is_set() or audio_stop.is_set():
                                 break
                         else:
-                            release_required = False
                             result = captured
                             recorded = True
                             await MyFunctions.picoh_wait(0.25)
@@ -561,6 +590,15 @@ class MyFunctions:
                                     break
                                 continue
                             raise_if_cancelled()
+                            await MyFunctions.baseCol(0, 0, 5)
+                            raise_if_cancelled()
+                            if stop.is_set() or capture_token.is_set() or audio_stop.is_set():
+                                recorded = False
+                                result = None
+                                if stop.is_set() or audio_stop.is_set():
+                                    break
+                                continue
+                            release_required = False
                             transcript_text = (
                                 captured.get("text") if isinstance(captured, dict) else None
                             )
@@ -575,8 +613,6 @@ class MyFunctions:
                                 recorded = False
                                 recording = False
                                 result = None
-                                if not stop.is_set():
-                                    await MyFunctions.baseCol(0, 0, 5)
                     can_listen = True
                     listening = False
                 except asyncio.CancelledError:
@@ -597,7 +633,11 @@ class MyFunctions:
                         release_required = True
                     if stop.is_set() or audio_stop.is_set():
                         break
-                except (CaptureStopped, WorkerBusyError, WorkerClosedError) as exc:
+                except WorkerClosedError as exc:
+                    raise_if_cancelled()
+                    print(f"Audio worker closed: {exc}")
+                    break
+                except (CaptureStopped, WorkerBusyError) as exc:
                     raise_if_cancelled()
                     print(f"Audio turn unavailable: {exc}")
                     if isinstance(exc, WorkerBusyError):
@@ -864,7 +904,7 @@ def _install_runtime_sigint(
     except (NotImplementedError, OSError, RuntimeError):
         try:
             previous = signal.getsignal(signal.SIGINT)
-            signal.signal(signal.SIGINT, signal_handler)
+            signal.signal(signal.SIGINT, runtime_signal_handler(loop, stop))
             return None, previous
         except (OSError, ValueError):
             return None, None

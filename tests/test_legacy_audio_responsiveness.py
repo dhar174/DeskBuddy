@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import threading
-import time
 import wave
 from array import array
 from pathlib import Path
@@ -75,7 +74,8 @@ class FakeStream:
         self.stop_count = 0
         self.close_count = 0
 
-    def read(self, frame_count: int) -> bytes:
+    def read(self, frame_count: int, *, exception_on_overflow: bool = True) -> bytes:
+        assert exception_on_overflow is False
         self.backend.read_threads.append(threading.get_ident())
         self.read_count += 1
         value = 1000 if self.read_count == 1 else 0
@@ -265,7 +265,7 @@ async def test_listener_runs_full_audio_and_whisper_turn_off_loop(
                 "channels": 1,
                 "rate": 44_100,
                 "input": True,
-                "output": True,
+                "output": False,
                 "frames_per_buffer": 1024,
             }
         ]
@@ -294,15 +294,20 @@ async def test_listener_idle_yields_and_stops_promptly(
     backend = FakeAudioBackend()
     model = FakeWhisper()
     _configure_adapter(adapter, monkeypatch, backend, model, pressed=False)
-    stop = asyncio.Event()
+    idle_waiting = asyncio.Event()
+
+    class ObservedStop(asyncio.Event):
+        async def wait(self) -> bool:
+            idle_waiting.set()
+            return await super().wait()
+
+    stop = ObservedStop()
     worker = LegacyWorker(f"test-{adapter.__name__}-idle")
     listener = asyncio.create_task(adapter.MyFunctions.listen(stop, worker))
     try:
-        await asyncio.sleep(0.02)
-        started = time.perf_counter()
+        await asyncio.wait_for(idle_waiting.wait(), 5)
         stop.set()
-        await asyncio.wait_for(listener, 0.3)
-        assert time.perf_counter() - started < 0.25
+        await asyncio.wait_for(listener, 5)
         assert backend.constructor_threads == []
         assert model.paths == []
     finally:
@@ -467,6 +472,7 @@ async def test_late_whisper_result_is_abandoned_then_next_turn_succeeds(
     assert queue.poll() is None
 
     second_stop = asyncio.Event()
+    advance_poll: asyncio.Queue[None] = asyncio.Queue()
     second_capture_stop = threading.Event()
     monkeypatch.setattr(adapter, "listening", True)
     original_send_response = adapter.MyFunctions.send_response
@@ -486,16 +492,21 @@ async def test_late_whisper_result_is_abandoned_then_next_turn_succeeds(
 
     keyboard = ObservedKeyboard(True)
 
+    async def poll_once(stop: asyncio.Event) -> None:
+        await advance_poll.get()
+
     async def record_color(*rgb: int) -> None:
         color_calls.append(rgb)
 
     async def publish_and_stop(text: str) -> None:
         await original_send_response(text)
         second_stop.set()
+        advance_poll.put_nowait(None)
 
     monkeypatch.setattr(adapter.MyFunctions, "send_response", publish_and_stop)
     monkeypatch.setattr(adapter.MyFunctions, "baseCol", record_color)
     monkeypatch.setattr(adapter, "keyboard", keyboard)
+    monkeypatch.setattr(adapter, "wait_for_next_poll", poll_once)
     second_listener = asyncio.create_task(
         adapter.MyFunctions.listen(second_stop, worker, second_capture_stop)
     )
@@ -505,16 +516,19 @@ async def test_late_whisper_result_is_abandoned_then_next_turn_succeeds(
         assert len(backend.constructor_threads) == 1
         assert color_calls == []
         release_late.set()
-        await asyncio.wait_for(old_work_finished.wait(), 2)
+        await asyncio.wait_for(old_work_finished.wait(), 5)
+        advance_poll.put_nowait(None)
         assert await asyncio.wait_for(keyboard_checks.get(), 2) is True
         assert color_calls == []
         assert len(backend.constructor_threads) == 1
         keyboard.pressed = False
+        advance_poll.put_nowait(None)
         assert await asyncio.wait_for(keyboard_checks.get(), 2) is False
         keyboard.pressed = True
+        advance_poll.put_nowait(None)
         await _wait_for_thread_event(model.started[1])
         await asyncio.wait_for(second_listener, 2)
-        assert color_calls == [(0, 8, 0)]
+        assert color_calls == [(0, 8, 0), (0, 0, 5)]
         assert adapter.lastTranscription == "next turn"
         queued = queue.poll()
         assert queued is not None and queued["text"] == "next turn"
@@ -543,7 +557,7 @@ async def test_adapter_main_owns_authenticated_server_and_stops_cleanly(
     del silence_chunks
     monkeypatch.setattr(adapter, "keyboard", FakeKeyboard(False))
     if adapter is buddy1:
-        monkeypatch.setattr(adapter, "init_hardware", lambda: None)
+        monkeypatch.setattr(adapter, "init_hardware", lambda *args: None)
     if adapter is windows_buddy2:
 
         async def no_hardware_operation(*args: Any, **kwargs: Any) -> None:

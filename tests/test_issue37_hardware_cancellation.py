@@ -196,6 +196,7 @@ async def test_uncertain_led_requires_release_and_fresh_press(
     colors: list[tuple[int, int, int]] = []
     captures: list[bool] = []
     stop = asyncio.Event()
+    advance_poll: asyncio.Queue[None] = asyncio.Queue()
     published = asyncio.Event()
     worker = LegacyWorker("test-uncertain-led-recovery")
     original_send_response = adapter.MyFunctions.send_response
@@ -221,23 +222,31 @@ async def test_uncertain_led_requires_release_and_fresh_press(
     async def wait_for_reply(seconds: float) -> None:
         return None
 
+    async def poll_once(stop_event: asyncio.Event) -> None:
+        if not stop_event.is_set():
+            await advance_poll.get()
+
     monkeypatch.setattr(adapter.MyFunctions, "baseCol", color)
     monkeypatch.setattr(adapter.MyFunctions, "picoh_wait", wait_for_reply)
     monkeypatch.setattr(adapter.MyFunctions, "send_response", publish)
+    monkeypatch.setattr(adapter, "wait_for_next_poll", poll_once)
     monkeypatch.setattr(adapter, "_capture_operation", capture)
     listener = asyncio.create_task(adapter.MyFunctions.listen(stop, worker))
     try:
         assert await asyncio.wait_for(keyboard.checked.get(), 2) is True
+        advance_poll.put_nowait(None)
         assert await asyncio.wait_for(keyboard.checked.get(), 2) is True
         assert colors == [(0, 8, 0)]
         assert captures == []
         assert adapter.transcript_queue.poll() is None
         keyboard.pressed = False
+        advance_poll.put_nowait(None)
         assert await asyncio.wait_for(keyboard.checked.get(), 2) is False
         keyboard.pressed = True
+        advance_poll.put_nowait(None)
         await asyncio.wait_for(published.wait(), 2)
         await asyncio.wait_for(listener, 2)
-        assert colors == [(0, 8, 0), (0, 8, 0)]
+        assert colors == [(0, 8, 0), (0, 8, 0), (0, 0, 5)]
         assert captures == [True]
         item = adapter.transcript_queue.poll()
         assert item is not None and item["text"] == "fresh transcript"
@@ -388,6 +397,7 @@ async def test_unresolved_driver_requires_fresh_press_after_completion(
     published = asyncio.Event()
     release = threading.Event()
     stop = asyncio.Event()
+    advance_poll: asyncio.Queue[None] = asyncio.Queue()
     worker = LegacyWorker("test-preexisting-unresolved-led")
     colors: list[tuple[int, int, int]] = []
     captures: list[bool] = []
@@ -418,12 +428,17 @@ async def test_unresolved_driver_requires_fresh_press_after_completion(
     async def wait_for_reply(seconds: float) -> None:
         return None
 
+    async def poll_once(stop_event: asyncio.Event) -> None:
+        if not stop_event.is_set():
+            await advance_poll.get()
+
     monkeypatch.setattr(
         adapter, "picoh", SimpleNamespace(setBaseColour=lambda *rgb: colors.append(rgb))
     )
     monkeypatch.setattr(adapter.MyFunctions, "baseCol", color)
     monkeypatch.setattr(adapter.MyFunctions, "picoh_wait", wait_for_reply)
     monkeypatch.setattr(adapter.MyFunctions, "send_response", publish)
+    monkeypatch.setattr(adapter, "wait_for_next_poll", poll_once)
     monkeypatch.setattr(adapter, "_capture_operation", capture)
     executor._before_completion_notify_hook = lambda operation: loop.call_soon_threadsafe(
         finished.set
@@ -442,15 +457,18 @@ async def test_unresolved_driver_requires_fresh_press_after_completion(
         release.set()
         await asyncio.wait_for(finished.wait(), 2)
         assert not executor.has_unresolved_operation
+        advance_poll.put_nowait(None)
         assert await asyncio.wait_for(keyboard.checked.get(), 2) is True
         assert colors == [] and captures == []
         assert adapter.transcript_queue.poll() is None
         keyboard.pressed = False
+        advance_poll.put_nowait(None)
         assert await asyncio.wait_for(keyboard.checked.get(), 2) is False
         keyboard.pressed = True
+        advance_poll.put_nowait(None)
         await asyncio.wait_for(published.wait(), 2)
         await asyncio.wait_for(listener, 2)
-        assert colors == [(0, 8, 0)] and captures == [True]
+        assert colors == [(0, 8, 0), (0, 0, 5)] and captures == [True]
         item = adapter.transcript_queue.poll()
         assert item is not None and item["text"] == "fresh transcript"
     finally:
