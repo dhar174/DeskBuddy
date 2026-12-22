@@ -65,8 +65,10 @@ async def move_if_available(
     try:
         await runner(tracked, *args)
     except TransportError as error:
-        if entered.is_set() or isinstance(error, ExecutionOutcomeUnknown) or (
-            error.code != TransportErrorCode.EXECUTION_OUTCOME_UNKNOWN
+        if (
+            entered.is_set()
+            or isinstance(error, ExecutionOutcomeUnknown)
+            or (error.code != TransportErrorCode.EXECUTION_OUTCOME_UNKNOWN)
         ):
             raise
         raise MotionUnavailable from error

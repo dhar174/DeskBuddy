@@ -243,7 +243,9 @@ async def test_cancel_after_completed_idle_led_cannot_publish(
 
     monkeypatch.setattr(adapter, "keyboard", SimpleNamespace(is_pressed=lambda key: True))
     monkeypatch.setattr(adapter, "_capture_operation", lambda *args: {"text": "ignored"})
-    monkeypatch.setattr(adapter, "picoh", SimpleNamespace(setBaseColour=lambda *c: colors.append(c)))
+    monkeypatch.setattr(
+        adapter, "picoh", SimpleNamespace(setBaseColour=lambda *c: colors.append(c))
+    )
     monkeypatch.setattr(adapter.MyFunctions, "picoh_wait", no_wait)
     executor._before_completion_notify_hook = hook
     listener = asyncio.create_task(adapter.MyFunctions.listen(capture_stop=capture_stop))
