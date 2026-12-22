@@ -23,16 +23,16 @@ class WorkerClosedError(RuntimeError):
 class _Delivery(asyncio.Future[None]):
     """Forward Task.cancel() to the thread before the awaiting coroutine resumes."""
 
-    def __init__(self, result: Future[Any]) -> None:
+    def __init__(self, abandon: Callable[[], None]) -> None:
         super().__init__()
-        self._result_future = result
+        self._abandon = abandon
 
     def cancel(self, msg: Any = None) -> bool:
         if self.done():
             return False
         # Future.cancel() and set_running_or_notify_cancel() share the entry lock.
         # Once running, the callable retains ownership until it actually returns.
-        self._result_future.cancel()
+        self._abandon()
         return super().cancel(msg)
 
     def wake(self) -> None:
@@ -48,7 +48,7 @@ class _Operation(Generic[T]):
     abandoned: bool = False
 
     def __post_init__(self) -> None:
-        self.ready = _Delivery(self.result)
+        self.ready = _Delivery(self.abandon)
 
     def run(self, operation: Callable[[], T]) -> None:
         # This is the atomic handoff between asyncio cancellation and worker entry.
@@ -101,6 +101,11 @@ class LegacyWorker:
     @property
     def busy(self) -> bool:
         return self._active is not None and not self._active.result.done()
+
+    @property
+    def closed(self) -> bool:
+        """Report whether the owner has stopped accepting work."""
+        return self._closed
 
     @property
     def abandoned(self) -> bool:

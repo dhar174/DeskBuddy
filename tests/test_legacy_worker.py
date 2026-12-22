@@ -89,6 +89,68 @@ async def test_cancelled_waiter_never_enters_worker(worker: LegacyWorker) -> Non
         first.release.set()
 
 
+async def test_cancelling_running_call_immediately_abandons_resource(
+    worker: LegacyWorker,
+) -> None:
+    operation = BlockedCall()
+    stop = Event()
+    caller = asyncio.create_task(worker.submit(operation, stop=stop))
+    try:
+        await wait_for_event(operation.started)
+        active = worker._active
+        assert active is not None
+        assert caller.cancel()
+        assert not caller.done()
+        assert stop.is_set()
+        assert worker.busy and worker.abandoned
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        assert worker.busy and worker.abandoned
+        operation.release.set()
+        assert await asyncio.wait_for(asyncio.wrap_future(active.result), 5) == "first"
+        assert await asyncio.wait_for(worker.submit(lambda: "next"), 5) == "next"
+    finally:
+        operation.release.set()
+
+
+async def test_immediate_submit_after_cancellation_rejects_abandoned_owner(
+    worker: LegacyWorker,
+) -> None:
+    operation = BlockedCall()
+    stop = Event()
+    attempted = asyncio.Event()
+    unexpected_call = Event()
+    caller = asyncio.create_task(worker.submit(operation, stop=stop))
+    contender: asyncio.Task[None] | None = None
+
+    async def submit_contender() -> None:
+        attempted.set()
+        await worker.submit(unexpected_call.set)
+
+    try:
+        await wait_for_event(operation.started)
+        active = worker._active
+        assert active is not None
+        # The contender is scheduled before the cancelled caller can resume.
+        contender = asyncio.create_task(submit_contender())
+        assert caller.cancel()
+        await wait_for_event(attempted)
+        assert contender.done(), "the abandoned owner accepted a new waiting caller"
+        with pytest.raises(WorkerBusyError):
+            await contender
+        assert not unexpected_call.is_set()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        operation.release.set()
+        assert await asyncio.wait_for(asyncio.wrap_future(active.result), 5) == "first"
+        assert await asyncio.wait_for(worker.submit(lambda: "next"), 5) == "next"
+    finally:
+        if contender is not None and not contender.done():
+            contender.cancel()
+            await asyncio.gather(contender, return_exceptions=True)
+        operation.release.set()
+
+
 async def test_timeout_keeps_failed_abandoned_call_owned_until_real_completion(
     worker: LegacyWorker,
 ) -> None:
@@ -139,9 +201,11 @@ async def test_shutdown_detaches_caller_and_keeps_resource_busy(worker: LegacyWo
     active = asyncio.create_task(worker.submit(first, stop=stop))
     try:
         await wait_for_event(first.started)
+        assert not worker.closed
         waiting = asyncio.create_task(queue_second())
         await wait_for_event(waiting_started)
         worker.shutdown()
+        assert worker.closed
         for caller in (active, waiting):
             with pytest.raises(WorkerClosedError):
                 await asyncio.wait_for(caller, 5)
