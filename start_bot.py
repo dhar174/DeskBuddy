@@ -148,12 +148,14 @@ async def main(*, poller=None, max_turns=None):
     )
     local_only_checkbox.pack()
 
+    workers_started = False
     try:
         root.mainloop()
         if not button_text:
             return
         local_only = local_only_tk.get()
         BotCortex.start_workers()
+        workers_started = True
         await BotCortex.load_all_models(button_text, local_only)
         await helpers.load_models()
 
@@ -230,7 +232,8 @@ async def main(*, poller=None, max_turns=None):
                 handled_turns += 1
     finally:
         try:
-            BotCortex.shutdown_workers()
+            if workers_started:
+                BotCortex.shutdown_workers()
         finally:
             await rc.close_client()
 

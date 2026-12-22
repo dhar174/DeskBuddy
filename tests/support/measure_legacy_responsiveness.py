@@ -1039,23 +1039,26 @@ def _fake_robot_client(reply_sent: asyncio.Event) -> Any:
         command = "reply"
         request_id = "benchmark"
 
-    poller = _OneTurnPoller(reply_sent)
-
     class FakeRobotClient:
         TransportError = FakeTransportError
         SettingsError = FakeSettingsError
         ExecutionOutcomeUnknown = FakeExecutionOutcomeUnknown
         TRANSCRIPT_MODE_MISMATCH_MESSAGE = "polling mode mismatch"
 
+        def __init__(self) -> None:
+            self.reply_sent_at: float | None = None
+            self.closed_at: float | None = None
+
         def TranscriptPoller(self) -> Any:
-            return poller
+            return _OneTurnPoller(reply_sent)
 
         async def send_reply(self, _message: str) -> None:
             await asyncio.sleep(0.002)
+            self.reply_sent_at = time.perf_counter()
             reply_sent.set()
 
         async def close_client(self) -> None:
-            return None
+            self.closed_at = time.perf_counter()
 
     return FakeRobotClient()
 
@@ -1072,18 +1075,34 @@ async def _run_desktop_turn_case(
     fake_delay_ms: float,
     stall_ms: float,
 ) -> dict[str, Any]:
-    runtimes = [
-        _load_bot_case(
-            target=target,
-            data_dir=data_dir / f"turn-{index:02d}",
-            local_only=local_only,
-            use_disk_question_bank=False,
-            fake_delay_ms=fake_delay_ms,
-            stall_ms=stall_ms,
-            stall_target="chat_model.generate" if local_only else "openai.ChatCompletion.create",
-        )
-        for index in range(warmups + repetitions)
-    ]
+    namespace, _recorder, loader, counters = _load_bot_case(
+        target=target,
+        data_dir=data_dir,
+        local_only=local_only,
+        use_disk_question_bank=False,
+        fake_delay_ms=fake_delay_ms,
+        stall_ms=stall_ms,
+        stall_target="chat_model.generate" if local_only else "openai.ChatCompletion.create",
+    )
+    worker_start_ms = 0.0
+    start_workers = namespace.get("start_workers")
+    if start_workers is not None:
+
+        def timed_start_workers() -> Any:
+            nonlocal worker_start_ms
+            started = time.perf_counter()
+            try:
+                return start_workers()
+            finally:
+                worker_start_ms = (time.perf_counter() - started) * 1000.0
+
+        namespace["start_workers"] = timed_start_workers
+    reply_sent = asyncio.Event()
+    fake_rc = _fake_robot_client(reply_sent)
+    main = loader.load_start_bot_main(
+        namespace, fake_rc, local_only=local_only, button_text="Medium"
+    )
+    parameters = inspect.signature(main).parameters
     _, probe_server, prober, probe_server_start_ms = await _open_authenticated_probe(
         target=target,
         variant="buddy1",
@@ -1091,46 +1110,55 @@ async def _run_desktop_turn_case(
     iteration = 0
 
     async def operation() -> Mapping[str, Any]:
-        nonlocal iteration
-        namespace, _recorder, loader, counters = runtimes[iteration]
+        nonlocal iteration, worker_start_ms
         measured_operation = iteration >= warmups
         counters["targeted_fake_stall_armed"] = measured_operation
         counters["targeted_fake_stall_fired_this_operation"] = False
         iteration += 1
         _reset_bot_state(namespace, local_only=local_only)
-        start_workers = namespace.get("start_workers")
         worker_start_ms = 0.0
-        if start_workers is not None:
-            worker_started = time.perf_counter()
-            start_workers()
-            worker_start_ms = (time.perf_counter() - worker_started) * 1000.0
-        reply_sent = asyncio.Event()
-        fake_rc = _fake_robot_client(reply_sent)
-        parameters = inspect.signature(loader.load_start_bot_main).parameters
-        kwargs: dict[str, Any] = {
-            "local_only": local_only,
-            "button_text": "Medium",
-        }
+        reply_sent.clear()
+        fake_rc.reply_sent_at = None
+        fake_rc.closed_at = None
+        kwargs: dict[str, Any] = {}
         if "poller" in parameters:
             kwargs["poller"] = fake_rc.TranscriptPoller()
         if "max_turns" in parameters:
             kwargs["max_turns"] = 1
-        main = loader.load_start_bot_main(namespace, fake_rc, **kwargs)
         started = time.perf_counter()
-        task = asyncio.create_task(main())
+        task = asyncio.create_task(main(**kwargs))
+        reply_waiter = asyncio.create_task(reply_sent.wait())
         try:
-            await asyncio.wait_for(reply_sent.wait(), timeout=15.0)
-            turn_ms = (time.perf_counter() - started) * 1000.0
-        finally:
-            shutdown_started = time.perf_counter()
-            if not task.done():
+            completed, _ = await asyncio.wait(
+                (task, reply_waiter), timeout=15.0, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not reply_sent.is_set():
+                if task in completed:
+                    await task
+                    raise RuntimeError("desktop main returned before sending a reply")
+                raise RuntimeError("desktop main did not send a reply before the timeout")
+            if "max_turns" not in parameters and not task.done():
                 task.cancel()
             try:
-                await task
+                await asyncio.wait_for(task, timeout=15.0)
             except asyncio.CancelledError:
-                pass
-            await _maybe_call(namespace.get("shutdown_workers"))
-        shutdown_ms = (time.perf_counter() - shutdown_started) * 1000.0
+                current = asyncio.current_task()
+                if (
+                    "max_turns" in parameters
+                    or not task.cancelled()
+                    or (current is not None and current.cancelling())
+                ):
+                    raise
+            if fake_rc.reply_sent_at is None or fake_rc.closed_at is None:
+                raise RuntimeError("desktop main did not complete its reply and client cleanup")
+            turn_ms = (fake_rc.reply_sent_at - started) * 1000.0
+            shutdown_ms = (fake_rc.closed_at - fake_rc.reply_sent_at) * 1000.0
+        finally:
+            if not reply_waiter.done():
+                reply_waiter.cancel()
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(reply_waiter, task, return_exceptions=True)
         return {
             "operation_ms": turn_ms,
             "turn_ms": turn_ms,
@@ -1161,16 +1189,14 @@ async def _run_desktop_turn_case(
             "status": "ok",
             "path": "start_bot.main -> TranscriptPoller -> dispatch_reply -> send_reply(fake)",
             "transcript_source": "deterministic fake poller; authenticated loopback is measured separately",
-            "fake_sync_calls": sum(context[3]["fake_sync_calls"] for context in runtimes),
+            "fake_sync_calls": counters["fake_sync_calls"],
             "fake_sync_delay_ms_per_record": fake_delay_ms,
             "targeted_fake_stall_ms": stall_ms,
-            "targeted_fake_stall_fired": any(
-                context[3]["targeted_fake_stall_fired"] for context in runtimes
-            ),
+            "targeted_fake_stall_fired": counters["targeted_fake_stall_fired"],
             "targeted_fake_stall_expected_injections": repetitions if stall_ms > 0 else 0,
-            "targeted_fake_stall_injections": sum(
-                context[3]["targeted_fake_stall_injections"] for context in runtimes
-            ),
+            "targeted_fake_stall_injections": counters["targeted_fake_stall_injections"],
+            "main_accepts_injected_poller": "poller" in parameters,
+            "main_accepts_turn_limit": "max_turns" in parameters,
             "warmup_stall_policy": "no targeted 250 ms stalls during warmups",
             "worker_startup_ms": result["additional_timings_ms"].get("worker_startup_ms"),
             "authenticated_probe": probe_report,
@@ -1215,7 +1241,8 @@ class _FakeAudioStream:
         self.speech = struct.pack("<" + "h" * chunk_size, *([1200] * chunk_size))
         self.silence = bytes(chunk_size * 2)
 
-    def read(self, _chunk_size: int) -> bytes:
+    def read(self, _chunk_size: int, exception_on_overflow: bool = True) -> bytes:
+        _ = exception_on_overflow
         self.counts["audio_reads"] += 1
         if self.delay_ms:
             time.sleep(self.delay_ms / 1000.0)
@@ -1330,6 +1357,7 @@ class _FakeWhisper:
 
 async def _listener_kwargs(
     listener: Callable[..., Any],
+    audio_worker: Any = None,
 ) -> tuple[dict[str, Any], asyncio.Event | None]:
     parameters = inspect.signature(listener).parameters
     stop_event = asyncio.Event() if "stop_event" in parameters else None
@@ -1338,6 +1366,8 @@ async def _listener_kwargs(
         kwargs["stop_event"] = stop_event
     if "capture_stop" in parameters:
         kwargs["capture_stop"] = threading.Event()
+    if "audio_worker" in parameters and audio_worker is not None:
+        kwargs["audio_worker"] = audio_worker
     return kwargs, stop_event
 
 
@@ -1432,6 +1462,7 @@ async def _run_robot_listener_case(
     original_callable = listener
     transcript_event = asyncio.Event()
     idle_coroutines = _idle_coroutines(module) if mode == "idle" else []
+    audio_worker: Any = None
 
     async def send_response(text: str) -> Any:
         result = await base_send_response(text)
@@ -1443,7 +1474,7 @@ async def _run_robot_listener_case(
         transcript_event.clear()
         _reset_robot_state(module, keyboard, capture=mode == "capture")
         module.MyFunctions.send_response = send_response
-        kwargs, stop_event = await _listener_kwargs(original_callable)
+        kwargs, stop_event = await _listener_kwargs(original_callable, audio_worker)
         started = time.perf_counter()
         task = asyncio.create_task(original_callable(**kwargs))
         idle_tasks = [asyncio.create_task(coroutine()) for _, coroutine in idle_coroutines]
@@ -1538,6 +1569,14 @@ async def _run_robot_listener_case(
     )
     _ = probe_module
     try:
+        if "audio_worker" in inspect.signature(original_callable).parameters and hasattr(
+            module, "LegacyWorker"
+        ):
+            audio_worker = module.LegacyWorker("issue37-benchmark-audio")
+            audio_worker.start()
+            bind_worker = getattr(module, "_bind_runtime_audio_worker", None)
+            if bind_worker is not None:
+                bind_worker(audio_worker)
         result = await _collect_samples(
             operation=operation,
             warmups=warmups,
@@ -1548,10 +1587,20 @@ async def _run_robot_listener_case(
         )
     finally:
         module.MyFunctions.send_response = base_send_response
-        probe_client_shutdown_ms = await prober.stop()
-        server_shutdown_started = time.perf_counter()
-        await probe_server.stop()
-        server_shutdown_ms = (time.perf_counter() - server_shutdown_started) * 1000.0
+        try:
+            if audio_worker is not None:
+                shutdown_worker = getattr(module, "_shutdown_runtime_audio_worker", None)
+                if shutdown_worker is not None:
+                    shutdown_worker(audio_worker)
+                else:
+                    audio_worker.shutdown()
+        finally:
+            try:
+                probe_client_shutdown_ms = await prober.stop()
+            finally:
+                server_shutdown_started = time.perf_counter()
+                await probe_server.stop()
+                server_shutdown_ms = (time.perf_counter() - server_shutdown_started) * 1000.0
     probe_report = prober.report()
     for key in ("ping_rtt_ms", "poll_rtt_ms", "ack_rtt_ms"):
         result["timings_ms"][key] = probe_report[key]
@@ -1562,6 +1611,9 @@ async def _run_robot_listener_case(
             "path": f"{variant}.MyFunctions.listen -> capture -> Whisper -> send_response",
             "idle_coroutines_started": [name for name, _ in idle_coroutines],
             "fake_audio_read_delay_ms": audio_read_delay_ms,
+            "audio_worker_lifecycle": (
+                "shared_runtime_owner" if audio_worker is not None else "listener_default"
+            ),
             "fake_whisper_delay_ms": whisper_delay_ms,
             "targeted_fake_stall_ms": stall_ms if mode == "capture" else 0.0,
             "targeted_fake_stall_fired": whisper_fake.stall_fired,
