@@ -65,7 +65,7 @@ Every non-trivial engineering task, feature addition, or refactoring in DeskBudd
 - Dispatch tasks to appropriate domain specialists using `invoke_subagent`.
 - **Parallel Dispatch**: When tasks are independent (e.g. updating `memory-knowledge-engineer` semantic search while optimizing `hardware-robot-interface-specialist` socket timeout handling), dispatch subagents concurrently in a single tool call.
 - **Sequential Dispatch**: When dependencies exist (e.g. updating model quantization in `local-llm-runtime-engineer` before profiling end-to-end latency with `profiling-perf-engineer`), dispatch strictly in topological order.
-- Provide each subagent with clear prompt specifications: exact file paths, hardware constraints, tensor/data schemas, and explicit acceptance criteria.
+- Provide each subagent with clear prompt specifications: exact file paths, hardware constraints, tensor/data schemas, and concrete acceptance criteria.
 
 ### Phase 4: Multi-Gate Verification & Acceptance
 - **Gate 0 (Hardware & Mock Sanity)**: Verify that mock adapters load cleanly without physical Picoh hardware attached.
