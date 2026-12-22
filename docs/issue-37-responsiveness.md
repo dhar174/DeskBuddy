@@ -5,7 +5,8 @@
 `fb5f2c9db5e36de2cbf5884fec7f539a30dd5681`.
 
 See the [follow-up qualification](#follow-up-cancellation-and-responsiveness-qualification)
-for the latest results and merge hold.
+for the latest measured results. See the [BorgBrain stress-test context](#borgbrain-contended-host-stress-test)
+and the [deferred controlled rerun plan](#controlled-borgbrain-requalification-plan).
 
 ## Operation inventory
 
@@ -299,7 +300,7 @@ The corrected deterministic cancellation cases passed with dedicated worker
 threads and with the default executor. The tests verify transcript and reply
 state, physical operation accounting, and successful work after abandonment.
 
-Keep the merge hold in place. The cancellation fixes and Windows `buddy2` PCM
+The recommendation at the time was to hold the merge. The cancellation fixes and Windows `buddy2` PCM
 improvement passed their checks and both strict heartbeat criteria remain unmet.
 These measurements use CPU fakes and authenticated localhost. The byte-level
 equivalence tests include noisy PCM, while the timing trials use fixed synthetic
@@ -408,7 +409,7 @@ Ruff lint and format checks, mypy and the three legacy adapter syntax checks.
 The archived logs and command arrays are under `regression/python311` and
 `regression/python312` in the evidence directory named for the source SHA.
 
-**Keep the merge hold.** The follow-up passed the deterministic cancellation
+**Timing qualification remained unmet.** The follow-up passed the deterministic cancellation
 and PCM checks. On Windows build 26340, the corrected standard runs had **163
 of 59,774 callbacks at or above 20 ms** and **21 intervals above 50 ms**.
 The p99 values describe the distribution. Neither gate uses a percentile.
@@ -531,6 +532,121 @@ after analysis. This reads the 92 verified trials and writes
 `analysis/measured-turns.csv`. The original analysis retains all callbacks.
 The report covers CPU fakes and authenticated loopback only. No physical
 device, live model or external service was qualified.
+
+### BorgBrain contended-host stress test
+
+Treat the December 19, 2026 follow-up timing run (approximately 06:04–06:25
+Eastern) as a retrospective stress test on BorgBrain. The paired runner and
+its receipts are valid. The host conditions limit what the run can establish
+about the same build on a quiet machine.
+
+The host owner reported afterward that an advanced reinforcement learning
+training run and several other tests were running concurrently, and that free
+disk space had fallen into the hundreds of megabytes. The exact free space,
+process load and disk latency during each trial were unavailable. A later
+read-only check found about 15 GiB free on C:. Windows logs show PowerShell
+runtime failures and Hyper-V networking activity during the first corrected
+Python 3.11 root idle trial. The event-log check found no matching event
+during the worst Windows `buddy2` capture trial.
+
+Across the corrected standard trials, **59,611 of 59,774 heartbeats
+(99.73%)** were below 20 ms. All **16,913 attempted authenticated probes**
+succeeded, with **340 scheduled probe periods skipped**. Two Python 3.11
+trials accounted for **19 of the 21 intervals above 50 ms**. During the
+longest interval (887.47 ms), the audio worker finished WAV cleanup about
+435 ms before the next heartbeat. A fake read with a nominal 1 ms delay
+took 203.34 ms in that trial, while its longest WAV write took 2.48 ms.
+Those timings make host contention plausible and leave the specific cause
+and its share of the misses unquantified. The corrected sleeping controls
+also recorded 25 lag misses without PCM work.
+
+The existing matched comparisons show that the PCM improvement held under
+these conditions. Windows `buddy2` measured median post-capture PCM time fell
+from 21.54 to 0.26 ms on Python 3.11 and from 21.74 to 0.26 ms on Python 3.12.
+The late windows fell from 20/60 to 2/60 and from 15/60 to 1/60 respectively.
+The deterministic correctness receipts still apply to the pinned source.
+The timing record retains all 163 misses and 21 long intervals. Both strict
+criteria remain unmet overall. The project owner subsequently authorized
+merging the reviewed implementation so development can continue while
+controlled requalification is deferred under Issue #37.
+
+On BorgBrain, the preserved evidence is under
+`C:/Users/darf3/Documents/DeskBuddy-evidence/issue-37/pr-42/464f3f07c6a22dbce6090b50bed3032279ab93f2/`.
+Use `manifest.json`, `checksums.sha256` and the raw files there for the
+contended-host comparison.
+
+## Controlled BorgBrain requalification plan
+
+This run is deferred. Issue #37 tracks the outstanding timing qualification.
+The pinned comparison reproduces the stress-test build and isolates the effect
+of the host conditions. If qualifying a newer development build, record its
+source and runner revisions and report that comparison separately.
+
+1. **Pin the comparison.** Record the PR and issue states. Use clean
+   detached checkouts for the reviewed source
+   `b7faf381e10bf7c3d6ea480b784b1a16c2239c48` and corrected source
+   `464f3f07c6a22dbce6090b50bed3032279ab93f2`. Run the pinned corrected
+   harness from the corrected checkout for both sides. Use the same locked
+   CPython 3.11.0 and 3.12.2 environments, Windows build 26340 if still
+   installed, stock event loop, authenticated localhost and CPU fakes.
+   Record the actual build, source and runner identities and any differences.
+2. **Reserve a quiet window.** Schedule the run after RL training,
+   other tests and intensive background jobs have finished or have been
+   paused by their owner. Record active processes and VM/WSL workload,
+   power mode and actual free space on the OS, temp, environment and
+   evidence volumes before and after the run. Restore C: headroom before
+   timing. Around 100 GiB free is a practical planning target for a
+   meaningful contrast with the contended run. Log the actual amount and
+   confirm room for temp files and receipts. Leave routine OS protections
+   enabled and record any maintenance that overlaps the run.
+3. **Measure host activity on the same timeline.** Use one lightweight
+   Windows performance-counter collector at roughly one-second intervals.
+   Collect total and per-core CPU use, processor queue length, available
+   memory, hard faults, disk latency and queue depth. Record the baseline
+   process list and any known workload start and stop times. Capture a UTC
+   and `perf_counter` pair at each end under the same system clock and
+   retain the trial start and finish receipts for alignment. Verify the
+   collector before the formal run. Its sampling can miss sub-second bursts.
+   If severe stalls recur, investigate in a separate targeted scheduler
+   trace so tracing overhead stays outside the acceptance measurements.
+4. **Run the full matrix sequentially.** Apply the
+   [reproduction commands](#reproduction) from the clean corrected checkout
+   with the two SHAs above. Reuse the clean detached checkouts if present.
+   Preserve all trial settings and run order, with three paired trials per
+   interpreter for heartbeat alone, authenticated sleeper, root idle,
+   Windows `buddy2` idle and capture on all three adapters. That is 84
+   standard trials. Run the eight separate clock-alignment and PCM-isolation
+   controls, then both full candidate profiles with the 21 matched workloads,
+   calibration and unmatched scenario reported separately. Run any regression
+   or smoke checks outside the measurement window. For unattended execution,
+   use the single sequential runner, retain its checkpoint and exit
+   receipts, and schedule an in-chat heartbeat to check progress. Resume
+   only after verifying a diagnosed failure or interruption. Preserve all
+   attempts and record any host-condition departure before interpreting the
+   batch. If the quiet window was lost, retain the affected batch and use a
+   fresh window for a complete controlled run.
+5. **Preserve and assess.** Use a new evidence parent, for example
+   `pr-42/controlled-<UTC-run-id>/<corrected-source-sha>/`, so the evidence
+   leaf is still the corrected SHA and the stress-test archive is preserved.
+   Verify the original review ZIP against the existing SHA-256 in the
+   reproduction steps. Save raw heartbeat, probe and stage timestamps,
+   per-trial and aggregate summaries, host telemetry, checkpoint, exact
+   commands, exit receipts, archive inventory and checksums. Verify the 92
+   trial receipts and both full profiles before publishing the assessment.
+   Compare against the matched reviewed runs and the preserved stress test,
+   including the 25 ms PCM windows and any reproducible regression. Keep
+   historical arrays unavailable where only historical summaries exist.
+
+**Decision rule.** Every measured heartbeat must have scheduling lag
+**below 20 ms**, and there must be **zero consecutive observed intervals above
+50 ms**. Include every callback covered by the existing standard runner,
+including warmups. Report p99 separately. Diagnostics and calibration retain
+their separate totals, and control misses stay in the standard workloads
+where they occurred. Report the full candidate profiles against the same
+thresholds with the historical matched and unmatched distinctions. Any
+remaining timing failure keeps the corresponding criterion unmet. Record
+results and limitations in Issue #37, with the provenance of the source
+actually measured.
 
 ## Opt-in qualification on a provisioned runtime
 
