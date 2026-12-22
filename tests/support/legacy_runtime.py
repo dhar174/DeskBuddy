@@ -235,7 +235,7 @@ def load_botcortex_runtime(
     worker_owners = {
         "desktop": desktop_worker,
         "question-bank": LegacyWorker("question-bank-fixture", use_default_executor=True),
-        "vision": LegacyWorker("vision-fixture", use_default_executor=True),
+        "vision": LegacyWorker("vision-fixture"),
     }
     helpers_ns, _, _ = load_helpers_runtime(
         recorder=rec,
@@ -292,7 +292,7 @@ def load_botcortex_runtime(
         memory_store.clear()
         memory_store.update(my_dict)
 
-    def fake_vqa_sync(question: str, _settings: Any) -> str:
+    def fake_vqa_sync(question: str, _settings: Any, _stop: Any) -> str:
         rec.record("answer_visual_question", question)
         if vqa_handler is not None:
             result = vqa_handler(question)

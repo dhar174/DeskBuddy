@@ -43,6 +43,7 @@ def _worker_globals() -> dict[str, Any]:
     return {
         "_legacy_workers": workers,
         "_runtime_shutdown": False,
+        "threading": threading,
         "_get_legacy_worker": get_legacy_worker,
         "run_legacy_stage": run_legacy_stage,
         "LegacyWorker": LegacyWorker,

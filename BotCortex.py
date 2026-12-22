@@ -112,14 +112,32 @@ def _get_legacy_worker(name, *, use_default_executor=False):
 def start_workers():
     """Start the legacy runtime owners on the active asyncio loop."""
     global _runtime_shutdown
+    previous_shutdown = _runtime_shutdown
+    previous_workers = dict(_legacy_workers)
+    previous_loops = {name: worker._loop for name, worker in previous_workers.items()}
     _runtime_shutdown = False
     try:
         _get_legacy_worker("desktop", use_default_executor=False)
         _get_legacy_worker("question-bank", use_default_executor=True)
-        _get_legacy_worker("vision", use_default_executor=True)
-    except Exception:
-        _runtime_shutdown = True
-        shutdown_workers()
+        _get_legacy_worker("vision", use_default_executor=False)
+    except BaseException:
+        for name, worker in tuple(_legacy_workers.items()):
+            previous = previous_workers.get(name)
+            newly_created = worker is not previous
+            newly_started = previous is worker and previous_loops[name] is None and worker._loop is not None
+            if newly_created or newly_started:
+                try:
+                    worker.shutdown()
+                except Exception:
+                    logging.getLogger("BotCortex").exception(
+                        "Failed to roll back legacy worker %s", name
+                    )
+                if newly_created:
+                    if previous is None:
+                        _legacy_workers.pop(name, None)
+                    else:
+                        _legacy_workers[name] = previous
+        _runtime_shutdown = previous_shutdown
         raise
 
 
@@ -128,14 +146,24 @@ def shutdown_workers():
     global _runtime_shutdown
     _runtime_shutdown = True
     busy_names = []
+    first_error = None
     for name, worker in tuple(_legacy_workers.items()):
-        worker.shutdown()
+        try:
+            worker.shutdown()
+        except Exception as error:
+            logging.getLogger("BotCortex").exception(
+                "Could not stop legacy worker %s", name
+            )
+            if first_error is None:
+                first_error = error
         if worker.busy:
             busy_names.append(name)
     if busy_names:
         logging.getLogger("BotCortex").warning(
             "Legacy workers still active after shutdown: %s", ", ".join(busy_names)
         )
+    if first_error is not None:
+        raise first_error
 
 
 async def run_legacy_stage(operation, *, stop=None):
@@ -517,11 +545,9 @@ async def find_names(text, *, commit=True):
     nlp_snapshot = nlp
     names = await run_legacy_stage(lambda: _find_names_sync(text, nlp_snapshot))
     if commit:
-        merged_names = list(names)
-        for name in named_entities:
-            if name not in merged_names:
-                merged_names.append(name)
-        named_entities = merged_names
+        for name in names:
+            if name not in named_entities:
+                named_entities.append(name)
     return names
 
 
@@ -1655,9 +1681,9 @@ async def talk(text):
 async def get_list_of_list_of_strings(text):
     start_time = time.time()
     history_snapshot = tuple(history)
-    existing_names = tuple(named_entities)
-    names = await find_names(text, commit=False)
-    for name in existing_names:
+    names = list(named_entities)
+    found_names = await find_names(text, commit=False)
+    for name in found_names:
         if name not in names:
             names.append(name)
     # Generate a summary of the conversation so far and extract the main topics or themes
@@ -1884,8 +1910,9 @@ async def get_follow_up_question(txt, history):
     question = await run_legacy_stage(
         lambda: _openai_chat_sync(client, _openai_model_name(), tuple(messages))
     )
-    history_nonlocal.append(current_user_message)
-    history_nonlocal.append({"role": "assistant", "content": question})
+    if question:
+        history_nonlocal.append(current_user_message)
+        history_nonlocal.append({"role": "assistant", "content": question})
     return question
 
 
@@ -2107,7 +2134,9 @@ async def talk_history(text):
         )
 
     history.append(text)
-    named_entities = list(names)
+    for name in names:
+        if name not in named_entities:
+            named_entities.append(name)
     after_second = next_after_second
     after_first = True
     return final_result
@@ -2293,7 +2322,9 @@ async def talk_medium_with_history(text):
         )
     )
     history.append(text)
-    named_entities = list(names)
+    for name in names:
+        if name not in named_entities:
+            named_entities.append(name)
     after_first = True
     return reply
 
@@ -2489,21 +2520,26 @@ async def is_requesting_SD(txt):
 
 
 
-def _answer_visual_question_sync(question, settings):
+def _answer_visual_question_sync(question, settings, stop):
     global visionQA_processor
     global visionQA_model
     try:
         with _vqa_lock:
+            if stop.is_set():
+                return None
             if isinstance(settings.camera_source, str) and "://" not in settings.camera_source:
                 image = cv.imread(settings.camera_source)
                 result = image is not None
             else:
                 cam = cv.VideoCapture(settings.camera_source)
                 try:
-                    time.sleep(1)
+                    if stop.wait(1):
+                        return None
                     result, image = cam.read()
                 finally:
                     cam.release()
+            if stop.is_set():
+                return None
             if not result or image is None:
                 return "No image found"
             print(question)
@@ -2524,13 +2560,23 @@ def _answer_visual_question_sync(question, settings):
             device = torch.device(settings.torch_device(torch))
             # device = torch.device("cpu")
             print("Device for VQA: " + str(device))
+            if stop.is_set():
+                return None
             if visionQA_processor is None or visionQA_model is None:
                 processor_candidate = GitProcessor.from_pretrained(settings.vision_model_id)
+                if stop.is_set():
+                    return None
                 model_candidate = GitForCausalLM.from_pretrained(settings.vision_model_id)
+                if stop.is_set():
+                    return None
                 model_candidate.to(device)
+                if stop.is_set():
+                    return None
                 visionQA_processor, visionQA_model = processor_candidate, model_candidate
             else:
                 visionQA_model.to(device)
+            if stop.is_set():
+                return None
             pixel_values = visionQA_processor(
                 images=image, return_tensors="pt"
             ).pixel_values
@@ -2538,6 +2584,8 @@ def _answer_visual_question_sync(question, settings):
             pixel_values = pixel_values.to(device)
             pixel_values.shape
             print("VQA pixel_values: " + str(pixel_values))
+            if stop.is_set():
+                return None
             inputs = visionQA_processor(text=question, add_special_tokens=False).input_ids
 
             inputs = [visionQA_processor.tokenizer.cls_token_id] + inputs
@@ -2553,9 +2601,13 @@ def _answer_visual_question_sync(question, settings):
             # image = inputs.pop("pixel_values").to(model.device)
             # outputs = visionQA_model.generate(**inputs)
             # answer = visionQA_processor.decode(outputs[0], skip_special_tokens=True)
+            if stop.is_set():
+                return None
             generated_ids = visionQA_model.generate(
                 pixel_values=pixel_values, input_ids=inputs, max_length=50
             )
+            if stop.is_set():
+                return None
             answer = visionQA_processor.batch_decode(
                 generated_ids, skip_special_tokens=True
             )
@@ -2571,16 +2623,25 @@ def _answer_visual_question_sync(question, settings):
 
 async def answer_visual_question(question):
     question_snapshot = str(question)
-    worker = _get_legacy_worker("vision", use_default_executor=True)
+    worker = _get_legacy_worker("vision", use_default_executor=False)
+    stop = threading.Event()
 
     def answer():
+        if stop.is_set():
+            return None
         settings_snapshot = load_settings()
+        if stop.is_set():
+            return None
         if settings_snapshot.camera_source is None:
             return "No camera or image source configured. Set DESKBUDDY_CAMERA_SOURCE."
         print(cv.__version__)
-        return _answer_visual_question_sync(question_snapshot, settings_snapshot)
+        return _answer_visual_question_sync(question_snapshot, settings_snapshot, stop)
 
-    return await worker.submit(answer)
+    try:
+        return await worker.submit(answer, stop=stop)
+    except asyncio.CancelledError:
+        stop.set()
+        raise
 
 
 

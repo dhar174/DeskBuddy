@@ -128,7 +128,7 @@ def _vqa_runtime(
         "LegacyWorker": LegacyWorker,
         "WorkerBusyError": WorkerBusyError,
         "WorkerClosedError": WorkerClosedError,
-        "_legacy_workers": {"vision": LegacyWorker("review-vision", use_default_executor=True)},
+        "_legacy_workers": {"vision": LegacyWorker("review-vision")},
         "_runtime_shutdown": False,
     }
     exec(compile(module, str(BOT_CORTEX_PATH), "exec"), namespace)
@@ -505,6 +505,6 @@ def test_concurrent_cancelled_first_vqa_requests_publish_one_complete_cache() ->
         watchdog.cancel()
 
     assert result == "I think it is a cat"
-    assert counts == {"processor": 1, "model": 1}
+    assert counts == {"processor": 2, "model": 1}
     assert namespace["visionQA_processor"] is not None
     assert namespace["visionQA_model"] is not None
