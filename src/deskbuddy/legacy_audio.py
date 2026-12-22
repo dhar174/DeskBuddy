@@ -18,7 +18,7 @@ from sys import byteorder
 from threading import Event
 from typing import Any
 
-from deskbuddy.legacy_worker import LegacyWorker
+from deskbuddy.legacy_worker import LegacyWorker, WorkerClosedError
 
 
 class CaptureStopped(RuntimeError):
@@ -124,7 +124,7 @@ def capture_pcm(
             channels=1,
             rate=rate,
             input=True,
-            output=True,
+            output=False,
             frames_per_buffer=chunk_size,
         )
         cleanup.callback(stream.close)
@@ -134,10 +134,34 @@ def capture_pcm(
         samples = array("h")
         chunks: list[tuple[int, int, int, int]] = []
         peak = 0
+        pending = bytearray()
+        chunk_bytes = chunk_size * 2
 
         while True:
             _raise_if_stopped(stop)
-            chunk = array("h", stream.read(chunk_size))
+            if pending:
+                raw = bytes(pending)
+                pending.clear()
+            else:
+                raw = stream.read(chunk_size, exception_on_overflow=False)
+                _raise_if_stopped(stop)
+            if not raw:
+                raise RuntimeError("audio input ended before a complete PCM chunk")
+            if len(raw) < chunk_bytes:
+                partial = bytearray(raw)
+                while len(partial) < chunk_bytes:
+                    _raise_if_stopped(stop)
+                    frames_needed = (chunk_bytes - len(partial) + 1) // 2
+                    fragment = stream.read(frames_needed, exception_on_overflow=False)
+                    _raise_if_stopped(stop)
+                    if not fragment:
+                        raise RuntimeError("audio input ended before a complete PCM chunk")
+                    partial.extend(fragment)
+                raw = partial
+            if len(raw) > chunk_bytes:
+                pending.extend(raw[chunk_bytes:])
+                raw = raw[:chunk_bytes]
+            chunk = array("h", raw)
             if byteorder == "big":
                 chunk.byteswap()
             _raise_if_stopped(stop)
@@ -259,7 +283,17 @@ async def submit_until_stopped(
         capture_stop.set()
         operation_task.cancel()
 
+    async def stop_on_capture_stop() -> None:
+        # threading.Event has no event-loop notification and may be set by a
+        # different thread. Poll only while this capture is in flight.
+        while not capture_stop.is_set():
+            await asyncio.sleep(0.01)
+        # shutdown() sets the token itself and wakes submit with WorkerClosedError.
+        if not worker.closed:
+            operation_task.cancel()
+
     stop_task = asyncio.create_task(stop_on_shutdown())
+    capture_stop_task = asyncio.create_task(stop_on_capture_stop())
     try:
         try:
             # gather forwards parent cancellation immediately to the worker's
@@ -268,9 +302,15 @@ async def submit_until_stopped(
         finally:
             if not stop_task.done():
                 stop_task.cancel()
-            await asyncio.gather(stop_task, return_exceptions=True)
+            if not capture_stop_task.done():
+                capture_stop_task.cancel()
+            await asyncio.gather(stop_task, capture_stop_task, return_exceptions=True)
 
         # Resolve both success and failure only after the stop waiter is collected.
+        if not stop_event.is_set() and not operation_task.cancelled():
+            error = operation_task.exception()
+            if isinstance(error, WorkerClosedError):
+                raise error
         if stopped():
             capture_stop.set()
             return False, None

@@ -179,7 +179,8 @@ class AudioBackend:
         backend = self
 
         class Stream:
-            def read(self, frame_count: int) -> bytes:
+            def read(self, frame_count: int, *, exception_on_overflow: bool = True) -> bytes:
+                assert exception_on_overflow is False
                 assert frame_count == CHUNK
                 chunk = array("h", backend.chunks[backend.reads])
                 backend.reads += 1
@@ -271,7 +272,7 @@ def test_capture_wav_matches_reference_frames_and_format(
         "channels": 1,
         "rate": RATE,
         "input": True,
-        "output": True,
+        "output": False,
         "frames_per_buffer": CHUNK,
     }
     params = recorded["parameters"]
