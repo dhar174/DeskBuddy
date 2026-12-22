@@ -528,8 +528,12 @@ The external evidence directory contains the exact commands, timestamps,
 runner hashes, exit receipts and original review archive. To reproduce the
 supplemental measured-only table from a copy of that evidence, run
 `& $python312 "$evidence/reproduction/measured-turns.py" $evidence tests/support`
-after analysis. This reads the 92 verified trials and writes
-`analysis/measured-turns.csv`. The original analysis retains all callbacks.
+after analysis. Use the post-review analyzer from the PR for a relocated copy.
+It accepts the legacy absolute receipt paths and verifies the trial identities
+and digests against the copied files. The archived manifest wrapper still
+expects paths at the original location. The supplemental script reads the 92
+verified trials and writes `analysis/measured-turns.csv`. The original
+analysis retains all callbacks.
 The report covers CPU fakes and authenticated loopback only. No physical
 device, live model or external service was qualified.
 
@@ -580,7 +584,10 @@ contended-host comparison.
 This run is deferred. Issue #37 tracks the outstanding timing qualification.
 The pinned comparison reproduces the stress-test build and isolates the effect
 of the host conditions. If qualifying a newer development build, record its
-source and runner revisions and report that comparison separately.
+source and runner revisions and report that comparison separately. The
+post-review changes include audio cancellation monitoring and benchmark
+lifecycle corrections, so the timing results above apply to `464f3f07`
+and its original runner.
 
 1. **Pin the comparison.** Record the PR and issue states. Use clean
    detached checkouts for the reviewed source
