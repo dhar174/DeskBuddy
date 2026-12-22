@@ -91,9 +91,13 @@ def replace_once(source: str, old: str, new: str) -> str:
     return source.replace(old, new, 1)
 
 
-def instrumented_benchmark(mark: Any) -> Any:
-    benchmark_path = Path(__file__).with_name("measure_legacy_responsiveness.py")
-    source = benchmark_path.read_text(encoding="utf-8")
+def instrument_benchmark_source(source: str) -> str:
+    """Add measurements to the frozen benchmark's explicit source anchors.
+
+    These anchors retain the reviewed workload semantics. A changed or
+    duplicated anchor aborts the qualification instead of silently collecting
+    a different measurement.
+    """
     source = replace_once(
         source,
         "            started = time.perf_counter()\n            outcome = await operation()",
@@ -115,6 +119,12 @@ def instrumented_benchmark(mark: Any) -> Any:
         "        mark('listener_shutdown', 'end')\n"
         "        module.MyFunctions.send_response = base_send_response",
     )
+    return source
+
+
+def instrumented_benchmark(mark: Any) -> Any:
+    benchmark_path = Path(__file__).with_name("measure_legacy_responsiveness.py")
+    source = instrument_benchmark_source(benchmark_path.read_text(encoding="utf-8"))
     spec = importlib.util.spec_from_loader("issue37_benchmark_runtime", loader=None)
     if spec is None:
         raise RuntimeError("could not create benchmark module")
@@ -265,8 +275,8 @@ def wrap_stage(owner: Any, attribute: str, stage: str, mark: Any, *, static: boo
     setattr(owner, attribute, staticmethod(wrapped) if static else wrapped)
 
 
-def instrument_capture_padding(audio: Any, mark: Any) -> None:
-    source = textwrap.dedent(inspect.getsource(audio.capture_pcm))
+def instrument_capture_source(source: str) -> str:
+    """Add padding timestamps to both reviewed and corrected capture code."""
     source = replace_once(
         source,
         '    padding = array("h", [0]) * int(0.5 * rate)',
@@ -278,6 +288,11 @@ def instrument_capture_padding(audio: Any, mark: Any) -> None:
         '    _issue37_mark("padding", "end")\n'
         "    _raise_if_stopped(stop)\n    return sample_width, result",
     )
+    return source
+
+
+def instrument_capture_padding(audio: Any, mark: Any) -> None:
+    source = instrument_capture_source(textwrap.dedent(inspect.getsource(audio.capture_pcm)))
     audio._issue37_mark = mark
     exec(compile(source, audio.__file__, "exec"), vars(audio))
 
@@ -726,7 +741,10 @@ def run_controller(args: argparse.Namespace) -> None:
                 "exit_code": exit_code,
                 "stdout": stdout,
                 "stderr": stderr,
+                # Preserve the historical field for existing manifest tools and
+                # also include a portable reference for relocated evidence.
                 "output": str(output),
+                "output_relative": output.relative_to(root).as_posix(),
             }
             if exit_code == 0 and not stderr.strip() and output.is_file():
                 data = json.loads(output.read_text(encoding="utf-8"))

@@ -377,6 +377,31 @@ def write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None
             raise RuntimeError(f"CSV verification failed: {path}")
 
 
+def receipt_output_relative(recorded: str, expected: set[str]) -> str:
+    """Match portable paths and archived absolute paths to the trial matrix.
+
+    The first qualification stored Windows absolute paths.  Match those only
+    by a complete expected trial suffix. The metadata, order and digest checks
+    below still establish which recorded trial occupies that location.
+    """
+    if not isinstance(recorded, str) or not recorded:
+        raise ValueError("empty or invalid trial receipt output path")
+    normalized = recorded.replace("\\", "/")
+    if any(part in (".", "..") for part in normalized.split("/")):
+        raise ValueError("trial receipt output path contains traversal")
+    absolute = normalized.startswith("/") or (
+        len(normalized) >= 3 and normalized[0].isalpha() and normalized[1:3] == ":/"
+    )
+    matches = [
+        path
+        for path in expected
+        if normalized == path or (absolute and normalized.endswith("/" + path))
+    ]
+    if len(matches) != 1:
+        raise ValueError("trial receipt paths do not match the required trial matrix")
+    return matches[0]
+
+
 def load_trials(root: Path) -> list[Trial]:
     """Require every specified trial and verify identity before analysis."""
     expected: list[tuple[Path, str, str, str, str, int]] = []
@@ -403,7 +428,8 @@ def load_trials(root: Path) -> list[Trial]:
     completed = checkpoint["completed"]
     if set(completed) != {str(i) for i in range(1, 93)}:
         raise ValueError("incomplete trial matrix: checkpoint does not contain 92 completed trials")
-    receipts: dict[Path, dict[str, Any]] = {}
+    expected_paths = {path.relative_to(root).as_posix() for path, *_ in expected}
+    receipts: dict[str, dict[str, Any]] = {}
     for order_text, receipt in completed.items():
         order = int(order_text)
         if receipt["order"] != order or receipt["exit_code"] != 0 or receipt["stderr"]:
@@ -414,11 +440,16 @@ def load_trials(root: Path) -> list[Trial]:
             or json.loads(receipt_path.read_text(encoding="utf-8")) != receipt
         ):
             raise ValueError(f"trial {order} receipt missing or disagrees with checkpoint")
-        output_path = Path(receipt["output"]).resolve()
+        output_path = receipt_output_relative(receipt["output"], expected_paths)
+        relative_output = receipt.get("output_relative")
+        if relative_output is not None and (
+            relative_output not in expected_paths or relative_output != output_path
+        ):
+            raise ValueError(f"trial {order} portable output disagrees with its receipt")
         if output_path in receipts:
             raise ValueError(f"multiple trial receipts reference {output_path}")
         receipts[output_path] = receipt
-    if set(receipts) != {path.resolve() for path, *_ in expected}:
+    if set(receipts) != expected_paths:
         raise ValueError("trial receipt paths do not match the required trial matrix")
 
     trials = []
@@ -426,7 +457,7 @@ def load_trials(root: Path) -> list[Trial]:
     runner_hashes: set[str] = set()
     benchmark_hashes: set[str] = set()
     for path, kind, revision, interpreter, scenario, trial_number in expected:
-        receipt = receipts[path.resolve()]
+        receipt = receipts[path.relative_to(root).as_posix()]
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if digest != receipt["sha256"]:
