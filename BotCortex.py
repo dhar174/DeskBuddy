@@ -5,7 +5,7 @@ import asyncio
 import logging
 import threading
 import psutil
-from deskbuddy import question_bank
+from deskbuddy import legacy_history, question_bank
 from deskbuddy.legacy_worker import LegacyWorker, WorkerBusyError, WorkerClosedError
 from deskbuddy.settings import SettingsError, load_settings
 from PIL import Image
@@ -252,10 +252,6 @@ history_nonlocal = [
         "content": "I had a good day. I played some video games in the afternoon.",
     },
     {"role": "assistant", "content": "That sounds fun! What games did you play?"},
-    {
-        "role": "assistant",
-        "content": "Thanks, I'll definitely keep that in mind. How is your schoolwork going?",
-    },
     {
         "role": "user",
         "content": "Hey, have you played any of the Legend of Zelda games?",
@@ -614,16 +610,26 @@ async def generate_summary(text, history_snapshot=None):
     summarizer_snapshot = longsummarizer
     fp_sum_snapshot = fp_sum
     local_only_snapshot = local_only_mode
-    return await run_legacy_stage(
-        lambda: _generate_summary_sync(
-            text,
-            history_snapshot,
-            sumtokenizer_snapshot,
-            summarizer_snapshot,
-            fp_sum_snapshot,
-            local_only_snapshot,
+    try:
+        summary = await run_legacy_stage(
+            lambda: _generate_summary_sync(
+                text,
+                history_snapshot,
+                sumtokenizer_snapshot,
+                summarizer_snapshot,
+                fp_sum_snapshot,
+                local_only_snapshot,
+            )
         )
-    )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logging.getLogger("BotCortex").warning(
+            "Conversation summarization failed (%s); continuing without summary.",
+            type(exc).__name__,
+        )
+        return ""
+    return legacy_history.normalize_text(summary) or ""
 
 
 # Function to extract the main topics or themes from a summary
@@ -941,7 +947,7 @@ async def init_medium_with_history():
     model.eval()
     model.to(device)
 
-    await talk_history(first_prompt)
+    await talk_history(first_prompt, is_warmup=True)
     print("time to init medium: " + str(time.time() - start_time))
 
     return model, tokenizer
@@ -1528,7 +1534,7 @@ async def init():
     # print("outputs")
     # print("\n")
     # print(tokenizer.decode(outputs[0], skip_special_tokens=True))
-    await talk_history(first_prompt)
+    await talk_history(first_prompt, is_warmup=True)
     print("time to init large: " + str(time.time() - start_time))
 
     return model, tokenizer
@@ -1553,11 +1559,14 @@ def _generate_reply_sync(text, model_snapshot, tokenizer_snapshot, device_snapsh
             temperature=0.75,
             pad_token_id=tokenizer_snapshot.bos_token_id,
         )
+        prompt_length = prompt.shape[-1]
+        if len(output) == 0 or len(output[:, prompt_length:]) == 0:
+            return ""
         reply = tokenizer_snapshot.decode(
-            output[:, prompt.shape[-1]:][0], skip_special_tokens=True
+            output[:, prompt_length:][0], skip_special_tokens=True
         )
         print(reply)
-        return reply
+        return legacy_history.normalize_text(reply) or ""
 
     prompt = tokenizer_snapshot(text, return_tensors="pt")
     prompt = {key: value.to(device_snapshot) for key, value in prompt.items()}
@@ -1572,6 +1581,8 @@ def _generate_reply_sync(text, model_snapshot, tokenizer_snapshot, device_snapsh
             early_stopping=False,
         )
         prompt_length = prompt["input_ids"].shape[-1]
+        if len(output) == 0 or len(output[:, prompt_length:]) == 0:
+            return ""
         generated = output[:, prompt_length:][0]
         reply = tokenizer_snapshot.decode(generated, skip_special_tokens=True)
     else:
@@ -1584,9 +1595,11 @@ def _generate_reply_sync(text, model_snapshot, tokenizer_snapshot, device_snapsh
             no_repeat_ngram_size=2,
             early_stopping=False,
         )
+        if len(output) == 0:
+            return ""
         reply = tokenizer_snapshot.decode(output[0], skip_special_tokens=True)
     print(reply)
-    return reply
+    return legacy_history.normalize_text(reply) or ""
 
 
 def _generate_large_history_reply_sync(
@@ -1638,6 +1651,8 @@ def _generate_large_history_reply_sync(
                 synced_gpus=True,
             ).to(device_snapshot)
 
+    if len(reply_ids) == 0:
+        return ""
     output = [
         tokenizer_snapshot.decode(
             generated,
@@ -1646,22 +1661,13 @@ def _generate_large_history_reply_sync(
         )
         for generated in reply_ids
     ]
-    for index in range(len(output)):
-        for batch_index in range(len(input_tokens["input_ids"])):
-            prompt = tokenizer_snapshot.decode(
-                input_tokens["input_ids"][batch_index], skip_special_tokens=True
-            )
-            output[index] = output[index].replace(prompt, "")
-        separator = "\n"
-        if output[index][0] == "\n":
-            separator = "   "
-        stripped = output[index].split(separator, 1)[0]
-        colon = stripped.find(":")
-        if colon != -1:
-            name = stripped[: colon - 1]
-            if name.lower() == "you:" or name in names:
-                stripped = stripped[colon + 1 :]
-    return output[0]
+    if not output:
+        return ""
+    prompts = [
+        tokenizer_snapshot.decode(prompt_ids, skip_special_tokens=True)
+        for prompt_ids in input_tokens["input_ids"]
+    ]
+    return legacy_history.clean_large_decoded_output(output[0], prompts, names)
 
 
 @_serialize_turn
@@ -1710,14 +1716,16 @@ def _generate_follow_up_sync(text, model_snapshot, tokenizer_snapshot):
         return_tensors="pt",
     )
     generated = model_snapshot.generate(context, early_stopping=True)
-    return tokenizer_snapshot.decode(generated[0])
+    if len(generated) == 0:
+        return ""
+    return legacy_history.normalize_text(tokenizer_snapshot.decode(generated[0])) or ""
 
 
 def _openai_chat_sync(client, model_name, messages):
     response = client.ChatCompletion.create(
         model=model_name, messages=[dict(message) for message in messages]
     )
-    return response["choices"][0]["message"]["content"]
+    return legacy_history.extract_openai_chat_content(response)
 
 
 def _visual_question_cloud_sync(text, client, model_name):
@@ -1876,44 +1884,75 @@ async def is_visual_q(txt):
 
 
 
-async def get_follow_up_question(txt, history):
+async def get_follow_up_question(txt, history, *, commit_history=False):
     global history_nonlocal
     if local_only_mode:
         model_snapshot = qgen_model
         tokenizer_snapshot = qgen_tokenizer
-        return await run_legacy_stage(
-            lambda: _generate_follow_up_sync(txt, model_snapshot, tokenizer_snapshot)
-        )
+        try:
+            question = await run_legacy_stage(
+                lambda: _generate_follow_up_sync(txt, model_snapshot, tokenizer_snapshot)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logging.getLogger("BotCortex").warning(
+                "Local follow-up generation failed (%s); falling back to standard turn.",
+                type(exc).__name__,
+            )
+            return ""
+        return legacy_history.normalize_text(question) or ""
 
     current_user_message = {
         "role": "user",
-        "content": "Ask a followup question about the following text to get more information: "
-        + "Ask a followup question about the following text: "
-        + txt,
+        "content": "Ask a followup question about the following text: " + str(txt),
     }
     system_message = {
         "role": "system",
         "content": "The assistant's name is Cooper. Cooper's Persona: Cooper is a living AI robot with his own thoughts and perspectives that asks follow-up questions to responses. Cooper's goal is to be the user's friend and to be helpful to them. Cooper is smart, friendly, and likes to make people laugh. Cooper tells jokes, offers friendly advice, and is empathetic. Cooper cares very much about user's future, and wants her to do well, and for this reason he asks meaningful follow-up questions that really help him get at the heart of the topic being discussed.",
     }
-    source_history = history if history and all(
-        isinstance(entry, dict) for entry in history
-    ) else history_nonlocal
+    source_history = (
+        history
+        if history and all(isinstance(entry, dict) for entry in history)
+        else history_nonlocal
+    )
+    normalized = legacy_history.normalize_openai_messages(source_history)
     messages = [
-        dict(message)
-        for message in source_history
-        if isinstance(message, dict) and message.get("role") != "system"
+        entry.to_openai_message() for entry in normalized if entry.role != "system"
     ]
     if not messages or messages[-1] != current_user_message:
         messages.append(current_user_message)
     messages.insert(0, system_message)
     client = openai
-    question = await run_legacy_stage(
-        lambda: _openai_chat_sync(client, _openai_model_name(), tuple(messages))
-    )
-    if question:
-        history_nonlocal.append(current_user_message)
-        history_nonlocal.append({"role": "assistant", "content": question})
-    return question
+    try:
+        question = await run_legacy_stage(
+            lambda: _openai_chat_sync(client, _openai_model_name(), tuple(messages))
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logging.getLogger("BotCortex").warning(
+            "Cloud follow-up generation failed (%s); falling back to standard turn.",
+            type(exc).__name__,
+        )
+        return ""
+    cleaned_question = legacy_history.clean_cloud_reply(question)
+    if commit_history and cleaned_question:
+        max_messages, max_chars, _ = _history_limits()
+        existing = legacy_history.normalize_openai_messages(
+            history_nonlocal, system_prompt=system_message["content"]
+        )
+        updated = legacy_history.append_turn(
+            existing,
+            str(txt),
+            cleaned_question,
+            max_messages=max_messages,
+            max_chars=max_chars,
+        )
+        history_nonlocal[:] = legacy_history.project_openai_messages(
+            updated, system_message=system_message
+        )
+    return cleaned_question
 
 
 
@@ -1935,54 +1974,36 @@ async def classify_input(text, history):
         print("Follow up question: ", question)
         print("time to generate followup question: " + str(time.time() - start_time))
 
-        if question == "":
+        cleaned_question = legacy_history.normalize_text(question)
+        if cleaned_question is None:
             return text, False
         asked_follow_up = True
-        return question, True
+        return cleaned_question, True
     # if await helpers.is_requesting_image(text):
     #     print("REQUESTING IMAGE \n")
     # return text, False
 
     if await helpers.is_question(text):
         print("IS QUESTION")
-        if local_only_mode:
-            if is_vis:
-                print("IS VISUAL QUESTION \n")
-                # try:
-                start_time = time.time()
-                answer = await answer_visual_question(text)
-                print(
-                    "time to answer visual question: " + str(time.time() - start_time)
-                )
+        if is_vis:
+            print("IS VISUAL QUESTION \n")
+            start_time = time.time()
+            answer = await answer_visual_question(text)
+            print(
+                "time to answer visual question: " + str(time.time() - start_time)
+            )
 
-                print("Label of visual question: ", answer)
-                print("\n")
-                if (
-                    "i don't know" in answer.lower()
-                    or "no image" in answer.lower()
-                    or "no camera" in answer.lower()
-                ):
-                    return text, False
-                return answer, True
-        else:
-            if is_vis:
-                print("IS VISUAL QUESTION \n")
-                # try:
-                start_time = time.time()
-                answer = await answer_visual_question(text)
-                print(
-                    "time to answer visual question: " + str(time.time() - start_time)
-                )
-
-                print("Label of visual question: ", answer)
-                print("\n")
-                if (
-                    "i don't know" in answer.lower()
-                    or "no image" in answer.lower()
-                    or "no camera" in answer.lower()
-                ):
-                    return text, False
-                return answer, True
+            cleaned_answer = legacy_history.normalize_text(answer)
+            print("Label of visual question: ", cleaned_answer)
+            print("\n")
+            if (
+                cleaned_answer is None
+                or "i don't know" in cleaned_answer.lower()
+                or "no image" in cleaned_answer.lower()
+                or "no camera" in cleaned_answer.lower()
+            ):
+                return text, False
+            return cleaned_answer, True
         if await helpers.is_personal(text):
             print("IS PERSONAL QUESTION \n")
             return text, False
@@ -1990,12 +2011,13 @@ async def classify_input(text, history):
         answer, found = await query_memory(text)
         print("time to search query memory: " + str(time.time() - start_time))
 
-        if found and text not in answer:
+        cleaned_answer = legacy_history.normalize_text(answer)
+        if found and cleaned_answer is not None and text not in cleaned_answer:
             print("IS FOUND IN MEMORY OF QUESTIONS \n")
 
-            print("Label of memory question: ", answer)
+            print("Label of memory question: ", cleaned_answer)
             print("\n")
-            return answer, True
+            return cleaned_answer, True
         else:
             unfound_answer = True
             return text, False
@@ -2067,79 +2089,239 @@ async def save_history_export(summary, verbatim):
 
 
 
-@_serialize_turn
-async def talk_history(text):
+_DEFAULT_CLOUD_SYSTEM_MESSAGE = {
+    "role": "system",
+    "content": "You are a helpful AI robot assistant named Cooper. Cooper's Persona: Cooper is a living AI robot with his own thoughts and perspectives. Cooper's best friend is Human, and Cooper's goal is to be Human's friend and to be helpful to her. Cooper is smart, friendly, and likes to make people laugh. Cooper knows a lot about video games, Nintendo, and especially the Legend of Zelda. Cooper also likes cats. Cooper thinks farts are very funny. Cooper tells jokes, offers friendly advice, and is empathetic. Cooper cares very much about Human's future, and wants her to do well in school.\n",
+}
+
+
+def _history_limits():
+    try:
+        settings = load_settings()
+    except SettingsError:
+        return (
+            legacy_history.DEFAULT_MAX_HISTORY_MESSAGES,
+            legacy_history.DEFAULT_MAX_HISTORY_CHARS,
+            legacy_history.DEFAULT_HISTORY_CHECKPOINT_TURNS,
+        )
+    return (
+        settings.max_history_messages,
+        settings.max_history_chars,
+        settings.history_checkpoint_turns,
+    )
+
+
+async def _commit_and_export_turn(
+    *,
+    route,
+    raw_user_text,
+    reply_text,
+    summary=None,
+    names=(),
+    next_after_first=True,
+    next_after_second=None,
+    count_turn=True,
+    commit_history=True,
+    include_summary=False,
+    system_message=None,
+):
+    """Validate, bound, optionally checkpoint-export, and commit one turn."""
     global history
+    global history_nonlocal
     global named_entities
     global after_first
     global after_second
     global count_index
 
+    cleaned_reply = legacy_history.normalize_text(reply_text)
+    if cleaned_reply is None:
+        return ""
+    cleaned_user = legacy_history.normalize_text(raw_user_text)
+    if cleaned_user is None:
+        return ""
+
+    max_messages, max_chars, checkpoint_turns = _history_limits()
+    next_history = None
+    next_history_nonlocal = None
+    verbatim_text = ""
+
+    if commit_history:
+        if route == "local":
+            existing_entries = legacy_history.normalize_legacy_lines(history)
+            bounded_entries = legacy_history.append_turn(
+                existing_entries,
+                cleaned_user,
+                cleaned_reply,
+                max_messages=max_messages,
+                max_chars=max_chars,
+            )
+            next_history = legacy_history.project_legacy_lines(bounded_entries)
+            verbatim_text = "\n".join(next_history)
+        else:
+            effective_system = system_message or _DEFAULT_CLOUD_SYSTEM_MESSAGE
+            existing_entries = legacy_history.normalize_openai_messages(
+                history_nonlocal, system_prompt=effective_system["content"]
+            )
+            bounded_entries = legacy_history.append_turn(
+                existing_entries,
+                cleaned_user,
+                cleaned_reply,
+                max_messages=max_messages,
+                max_chars=max_chars,
+            )
+            next_history_nonlocal = legacy_history.project_openai_messages(
+                bounded_entries, system_message=effective_system
+            )
+            verbatim_text = "\n".join(
+                legacy_history.project_legacy_lines(bounded_entries)
+            )
+
+        checkpoint = count_turn and (count_index + 1 >= checkpoint_turns)
+        if checkpoint:
+            # Consume the checkpoint before awaiting disk I/O so cancellation
+            # between summary and verbatim writes cannot replay the summary append.
+            count_index = 0
+            summary_to_write = (
+                legacy_history.normalize_text(summary)
+                if include_summary and route == "local"
+                else None
+            )
+            try:
+                await save_history_export(summary_to_write, verbatim_text)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logging.getLogger("BotCortex").warning(
+                    "History export failed (%s); preserving prior files and keeping turn reply.",
+                    type(exc).__name__,
+                )
+        elif count_turn:
+            count_index += 1
+
+        if route == "local" and next_history is not None:
+            history[:] = next_history
+        elif route == "cloud" and next_history_nonlocal is not None:
+            history_nonlocal[:] = next_history_nonlocal
+
+    for name in names:
+        if name not in named_entities:
+            named_entities.append(name)
+    if next_after_second is not None:
+        after_second = next_after_second
+    after_first = next_after_first
+    return cleaned_reply
+
+
+@_serialize_turn
+async def talk_history(text, *, is_warmup=False):
+    raw_user_text = text
     history_snapshot = tuple(history)
-    text, early_stop = await classify_input(text, list(history_snapshot))
-    if early_stop:
-        return text
+    logger = logging.getLogger("BotCortex")
+
+    if not is_warmup:
+        try:
+            routed_text, early_stop = await classify_input(
+                raw_user_text, list(history_snapshot)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Input classification failed (%s); skipping turn.",
+                type(exc).__name__,
+            )
+            return ""
+        if early_stop:
+            return await _commit_and_export_turn(
+                route="local",
+                raw_user_text=raw_user_text,
+                reply_text=routed_text,
+                next_after_first=after_first,
+                next_after_second=after_second,
+                count_turn=True,
+                commit_history=True,
+                include_summary=False,
+            )
+    else:
+        routed_text = raw_user_text
 
     after_first_snapshot = after_first
     after_second_snapshot = after_second
     next_after_second = after_second_snapshot
+    model_prompt = routed_text
     if after_first_snapshot and not after_second_snapshot:
-        text = (
+        model_prompt = (
             "Cooper's Persona: Cooper is a living AI robot with his own thoughts and perspectives. Cooper's best friend is Human, and Cooper's goal is to be Human's friend and to be helpful to her. Cooper is smart, friendly, and likes to make people laugh. Cooper knows a lot about video games, Nintendo, and especially the Legend of Zelda. Cooper also likes cats. Cooper thinks farts are very funny. Cooper tells jokes, offers friendly advice, and is empathetic. Cooper cares very much about Human's future, and wants her to do well in school.\n"
             + "<START >\n"
-            + text
+            + routed_text
             + "\n Cooper: "
         )
         next_after_second = True
     elif after_first_snapshot and after_second_snapshot:
-        text = (
+        model_prompt = (
             "Cooper's Persona: Cooper is Human's chatbot, and Cooper's goal is to be Human's platonic friend and assistant to be helpful to her. Cooper is smart, friendly, and likes to make people laugh. Cooper tells jokes, offers friendly empathetic advice, and always is safe-for-work, family appropriate, rated PG, and never has romantic feelings as an AI chatbot. Cooper likes to chat about Nintendo games. \n"
             + "<START >\n"
             + "You: "
-            + text
+            + routed_text
             + " \n"
             + "Cooper: "
         )
 
-    history_text = "    ".join(history_snapshot)
-    inputs = await get_list_of_list_of_strings(history_text)
-    summary, names, topics = inputs
-    checkpoint = count_index == 10
+    history_text = legacy_history.history_to_context_text(
+        legacy_history.normalize_legacy_lines(history_snapshot)
+    )
+    try:
+        inputs = await get_list_of_list_of_strings(history_text)
+        summary, names, topics = inputs
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Context preparation failed (%s); continuing without context summary.",
+            type(exc).__name__,
+        )
+        summary, names, topics = "", [], []
 
     model_snapshot = model
     tokenizer_snapshot = tokenizer
     device_snapshot = device
     torch_snapshot = torch
-    final_result = await run_legacy_stage(
-        lambda: _generate_large_history_reply_sync(
-            text,
-            history_text,
-            summary,
-            tuple(names),
-            tuple(topics),
-            after_first_snapshot,
-            model_snapshot,
-            tokenizer_snapshot,
-            device_snapshot,
-            torch_snapshot,
+    try:
+        final_result = await run_legacy_stage(
+            lambda: _generate_large_history_reply_sync(
+                model_prompt,
+                history_text,
+                summary,
+                tuple(names),
+                tuple(topics),
+                after_first_snapshot,
+                model_snapshot,
+                tokenizer_snapshot,
+                device_snapshot,
+                torch_snapshot,
+            )
         )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Large reply generation failed (%s); skipping turn.",
+            type(exc).__name__,
+        )
+        return ""
+
+    return await _commit_and_export_turn(
+        route="local",
+        raw_user_text=raw_user_text,
+        reply_text=final_result,
+        summary=summary,
+        names=names,
+        next_after_first=True,
+        next_after_second=next_after_second,
+        count_turn=not is_warmup,
+        commit_history=not is_warmup,
+        include_summary=after_first_snapshot and local_only_mode,
     )
-
-    next_history = history_snapshot + (text,)
-    if checkpoint:
-        count_index = 0
-        await save_history_export(
-            summary if after_first_snapshot else None,
-            "\n".join(next_history),
-        )
-
-    history.append(text)
-    for name in names:
-        if name not in named_entities:
-            named_entities.append(name)
-    after_second = next_after_second
-    after_first = True
-    return final_result
 
 
 
@@ -2190,6 +2372,8 @@ def _generate_medium_history_reply_sync(
                 no_repeat_ngram_size=2,
                 early_stopping=False,
             ).to(device_snapshot)
+    if len(reply_ids) == 0:
+        return ""
     output = [
         tokenizer_snapshot.decode(
             generated,
@@ -2200,7 +2384,9 @@ def _generate_medium_history_reply_sync(
     ]
     print("Greedy output tokens:\n")
     print(output)
-    return output[0]
+    if not output:
+        return ""
+    return legacy_history.normalize_text(output[0]) or ""
 
 
 ##TODO: Function to decide what to store in memory
@@ -2209,21 +2395,39 @@ def _generate_medium_history_reply_sync(
 # config = transformers.AutoModelForSeq2SeqLM.from_pretrained("facebook/blenderbot-1B-distill")
 @_serialize_turn
 async def talk_medium_API_with_history(text):
-    global after_first
-    global history_nonlocal
-    global asked_follow_up
-
-    model_name = await run_legacy_stage(_openai_model_name)
+    raw_user_text = text
+    logger = logging.getLogger("BotCortex")
+    system_message = dict(_DEFAULT_CLOUD_SYSTEM_MESSAGE)
+    try:
+        model_name = await run_legacy_stage(_openai_model_name)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Could not resolve OpenAI model name (%s); skipping turn.",
+            type(exc).__name__,
+        )
+        return ""
     print("Using " + model_name + " model")
-    history_snapshot = tuple(dict(message) for message in history_nonlocal)
-    text, early_stop = await classify_input(text, list(history_snapshot))
-    print("text: " + text + "\n")
+    normalized_snapshot = legacy_history.normalize_openai_messages(history_nonlocal)
+    history_snapshot = [entry.to_openai_message() for entry in normalized_snapshot]
+    try:
+        routed_text, early_stop = await classify_input(raw_user_text, history_snapshot)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Input classification failed (%s); skipping turn.",
+            type(exc).__name__,
+        )
+        return ""
+    print("text: " + str(routed_text) + "\n")
 
     if early_stop and not asked_follow_up:
         current_user_message = {
             "role": "user",
             "content": "Please reword the following text to make it sound more interesting and to be worded with a relatable and friendly but casual tone, keeping all facts and details the same, as if responding to a direct question:"
-            + text,
+            + routed_text,
         }
         messages = [
             {
@@ -2246,87 +2450,160 @@ async def talk_medium_API_with_history(text):
             )
             messages.append({"role": "assistant", "content": " Response: " + answer})
         messages.append(current_user_message)
-        system_message = {
+        reword_system_message = {
             "role": "system",
             "content": "The assistant's job is to reword the given text to make it sound more interesting and to be worded with a relatable and friendly but casual tone, keeping all facts and details the same, as if responding to a direct question.",
         }
-        messages.insert(0, system_message)
+        messages.insert(0, reword_system_message)
         client = openai
+        try:
+            out = await run_legacy_stage(
+                lambda: _openai_chat_sync(client, model_name, tuple(messages))
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Cloud reword generation failed (%s); skipping turn.",
+                type(exc).__name__,
+            )
+            return ""
+        cleaned_out = legacy_history.clean_cloud_reply(out)
+        return await _commit_and_export_turn(
+            route="cloud",
+            raw_user_text=raw_user_text,
+            reply_text=cleaned_out,
+            next_after_first=after_first,
+            count_turn=True,
+            commit_history=True,
+            include_summary=False,
+            system_message=system_message,
+        )
+
+    if early_stop and asked_follow_up:
+        return await _commit_and_export_turn(
+            route="cloud",
+            raw_user_text=raw_user_text,
+            reply_text=routed_text,
+            next_after_first=after_first,
+            count_turn=True,
+            commit_history=True,
+            include_summary=False,
+            system_message=system_message,
+        )
+
+    current_user_message = {"role": "user", "content": "User:" + routed_text}
+    messages = legacy_history.project_openai_messages(
+        normalized_snapshot, system_message=system_message
+    )
+    messages.append(current_user_message)
+    client = openai
+    try:
         out = await run_legacy_stage(
             lambda: _openai_chat_sync(client, model_name, tuple(messages))
         )
-        if "Response:" in out:
-            out = out.replace("Response:", "")
-        history_nonlocal.append(current_user_message)
-        history_nonlocal.append({"role": "assistant", "content": out})
-        return out
-
-    if early_stop and asked_follow_up:
-        return text
-
-    current_user_message = {"role": "user", "content": "User:" + text}
-    system_message = {
-        "role": "system",
-        "content": "You are a helpful AI robot assistant named Cooper. Cooper's Persona: Cooper is a living AI robot with his own thoughts and perspectives. Cooper's best friend is Human, and Cooper's goal is to be Human's friend and to be helpful to her. Cooper is smart, friendly, and likes to make people laugh. Cooper knows a lot about video games, Nintendo, and especially the Legend of Zelda. Cooper also likes cats. Cooper thinks farts are very funny. Cooper tells jokes, offers friendly advice, and is empathetic. Cooper cares very much about Human's future, and wants her to do well in school.\n",
-    }
-    messages = [dict(message) for message in history_snapshot]
-    if messages[0] != system_message:
-        messages.insert(0, system_message)
-    messages.append(current_user_message)
-    client = openai
-    out = await run_legacy_stage(
-        lambda: _openai_chat_sync(client, model_name, tuple(messages))
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Cloud reply generation failed (%s); skipping turn.",
+            type(exc).__name__,
+        )
+        return ""
+    cleaned_out = legacy_history.clean_cloud_reply(out)
+    return await _commit_and_export_turn(
+        route="cloud",
+        raw_user_text=raw_user_text,
+        reply_text=cleaned_out,
+        next_after_first=True,
+        count_turn=True,
+        commit_history=True,
+        include_summary=False,
+        system_message=system_message,
     )
-    for marker in ("Cooper: ", "Human: ", "User: ", "You: "):
-        if marker in out:
-            out = out.split(marker.split(" ", maxsplit=1)[0])[1]
-    if history_nonlocal[0] != system_message:
-        history_nonlocal.insert(0, system_message)
-    history_nonlocal.append(current_user_message)
-    history_nonlocal.append({"role": "assistant", "content": out})
-    after_first = True
-    return out
 
 
 
 @_serialize_turn
 async def talk_medium_with_history(text):
-    global model
-    global named_entities
-    global device
-    global after_first
-    global history
-
+    raw_user_text = text
+    logger = logging.getLogger("BotCortex")
     print("Using medium model")
     history_snapshot = tuple(history)
-    text, early_stop = await classify_input(text, list(history_snapshot))
+    try:
+        routed_text, early_stop = await classify_input(
+            raw_user_text, list(history_snapshot)
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Input classification failed (%s); skipping turn.",
+            type(exc).__name__,
+        )
+        return ""
     if early_stop:
-        return text
+        return await _commit_and_export_turn(
+            route="local",
+            raw_user_text=raw_user_text,
+            reply_text=routed_text,
+            next_after_first=after_first,
+            count_turn=True,
+            commit_history=True,
+            include_summary=False,
+        )
 
-    history_text = "    ".join(history_snapshot)
-    summary, names, topics = await get_list_of_list_of_strings(history_text)
+    history_text = legacy_history.history_to_context_text(
+        legacy_history.normalize_legacy_lines(history_snapshot)
+    )
+    try:
+        summary, names, topics = await get_list_of_list_of_strings(history_text)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Context preparation failed (%s); continuing without context summary.",
+            type(exc).__name__,
+        )
+        summary, names, topics = "", [], []
+
     model_snapshot = model
     tokenizer_snapshot = tokenizer
     device_snapshot = device
     torch_snapshot = torch
-    reply = await run_legacy_stage(
-        lambda: _generate_medium_history_reply_sync(
-            text,
-            summary,
-            tuple(names),
-            tuple(topics),
-            model_snapshot,
-            tokenizer_snapshot,
-            device_snapshot,
-            torch_snapshot,
+    try:
+        reply = await run_legacy_stage(
+            lambda: _generate_medium_history_reply_sync(
+                routed_text,
+                summary,
+                tuple(names),
+                tuple(topics),
+                model_snapshot,
+                tokenizer_snapshot,
+                device_snapshot,
+                torch_snapshot,
+            )
         )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Medium reply generation failed (%s); skipping turn.",
+            type(exc).__name__,
+        )
+        return ""
+
+    return await _commit_and_export_turn(
+        route="local",
+        raw_user_text=raw_user_text,
+        reply_text=reply,
+        summary=summary,
+        names=names,
+        next_after_first=True,
+        count_turn=True,
+        commit_history=True,
+        include_summary=after_first and local_only_mode,
     )
-    history.append(text)
-    for name in names:
-        if name not in named_entities:
-            named_entities.append(name)
-    after_first = True
-    return reply
 
 
 

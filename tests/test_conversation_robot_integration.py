@@ -1044,7 +1044,7 @@ async def test_transcript_ack_lost_after_dispatch_is_not_retried_when_side_effec
 
 @pytest.mark.parametrize("result", [None, "", "\n \t"], ids=["error", "empty", "whitespace"])
 async def test_unusable_provider_result_skips_speech_and_next_turn_recovers(
-    conversation, result, capsys
+    conversation, result, caplog
 ):
     rec = conversation.recorder
 
@@ -1055,19 +1055,23 @@ async def test_unusable_provider_result_skips_speech_and_next_turn_recovers(
             return result
         return "I can help now."
 
-    await conversation.run(
-        ["Hello", "I"],
-        local_only=False,
-        is_question=False,
-        nli_classifier=FakeNLIClassifier(rec, routes=nli_routes()),
-        openai_sdk=FakeOpenAISDK(rec, chat_reply=chat_reply),
-    )
+    with caplog.at_level("WARNING", logger="BotCortex"):
+        await conversation.run(
+            ["Hello", "I"],
+            local_only=False,
+            is_question=False,
+            nli_classifier=FakeNLIClassifier(rec, routes=nli_routes()),
+            openai_sdk=FakeOpenAISDK(rec, chat_reply=chat_reply),
+        )
 
     assert conversation.requests == ["poll", "poll", "reply"]
     assert conversation.spoken == ["I can help now."]
     assert rec.count("openai.ChatCompletion.create") == 2
     if result is None:
-        assert "Could not generate a reply (RuntimeError)" in capsys.readouterr().out
+        assert any(
+            "Cloud reply generation failed (RuntimeError)" in record.message
+            for record in caplog.records
+        )
 
 
 @pytest.mark.parametrize("failure", ["before-transmission", "server-rejection"])

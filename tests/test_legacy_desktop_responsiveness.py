@@ -152,8 +152,11 @@ async def test_local_generation_is_responsive_cancel_safe_and_reusable(
 
         reply = await cortex["talk_history"]("Second turn after release")
         assert reply == "LOCAL_MODEL_REPLY"
-        assert cortex["history"] == before["history"] + ["Second turn after release"]
-        assert cortex["count_index"] == before["count_index"]
+        assert cortex["history"] == [entry.strip() for entry in before["history"]] + [
+            "Human: Second turn after release",
+            "Cooper: LOCAL_MODEL_REPLY",
+        ]
+        assert cortex["count_index"] == before["count_index"] + 1
     finally:
         gate.release.set()
         cortex["shutdown_workers"]()
@@ -387,7 +390,10 @@ async def test_successful_history_checkpoint_publishes_summary_then_committed_hi
         assert (tmp_path / "history_verbatim.txt").read_text(encoding="utf-8") == "\n".join(
             cortex["history"]
         )
-        assert "Published checkpoint turn" in cortex["history"][-1]
+        assert cortex["history"][-2:] == [
+            "Human: Published checkpoint turn",
+            "Cooper: LOCAL_MODEL_REPLY",
+        ]
         assert cortex["count_index"] == 0
     finally:
         cortex["shutdown_workers"]()
