@@ -98,7 +98,24 @@ malformed URLs are rejected by bootstrap without contacting the camera.
 
 Move existing `question_file.json`, `history_verbatim.txt` and `history_summary.txt`
 from the old checkout to the configured data_dir yourself before starting the
-legacy application. No automatic migration or overwrite is performed. Large mode
+legacy application. No automatic migration or overwrite is performed.
+Retained legacy stateful routes (`talk_history`, `talk_medium_with_history`, and
+`talk_medium_API_with_history`) store clean `(user, assistant)` pairs without
+prompt/persona wrappers, keeping local and cloud history isolated. History is
+bounded by `DESKBUDDY_MAX_HISTORY_MESSAGES` (default `20`, non-system) and
+`DESKBUDDY_MAX_HISTORY_CHARS` (default `8000`, non-system), dropping the oldest
+complete turn pairs while preserving the cloud `system` prompt (and keeping the
+newest pair intact if it alone exceeds the character budget).
+`DESKBUDDY_HISTORY_CHECKPOINT_TURNS` (default `10`) controls the awaited export
+cadence across all three stateful routes: local checkpoints append a non-blank
+summary to `history_summary.txt` before atomically replacing
+`history_verbatim.txt`, while cloud checkpoints write `history_verbatim.txt` only
+(no extra OpenAI summarization call). Empty, malformed, or failed non-cancel
+generation returns `""` without committing history or dispatching speech.
+`asyncio.CancelledError` rolls back turn state (leaving `count_index` consumed
+at `0`), whereas non-cancel export/summary errors log a warning, keep existing
+on-disk files intact, keep the valid in-memory turn, and return the reply.
+Large mode
 requires `DESKBUDDY_CHECKPOINT_DIR` and `DESKBUDDY_TOKENIZER_DIR`; neither defaults
 to a checkout directory. Medium mode's saved Accelerate state also requires an
 explicit checkpoint_dir. Auxiliary pretrained model identifiers now have settings

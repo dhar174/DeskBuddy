@@ -73,7 +73,7 @@ def test_normal_conversation_routes_to_openai_chat_in_medium_api_mode(
 
     reply = asyncio.run(ns["talk_medium_API_with_history"]("I played Zelda today"))
 
-    assert reply == " That Zelda dungeon sounds awesome!"
+    assert reply == "That Zelda dungeon sounds awesome!"
     chat_calls = recorder.for_target("openai.ChatCompletion.create")
     assert len(chat_calls) == 1
     assert chat_calls[0].kwargs["model"] == "gpt-3.5-turbo-test"
@@ -138,7 +138,7 @@ def test_visual_question_in_medium_api_mode_rewords_vqa_answer_without_memory_or
 
     reply = asyncio.run(ns["talk_medium_API_with_history"]("What am I holding?"))
 
-    assert reply == " Looks like you're holding a bright red mug!"
+    assert reply == "Looks like you're holding a bright red mug!"
     assert recorder.count("answer_visual_question") == 1
     assert recorder.count("load_qdict_from_json") == 0
     chat_calls = recorder.for_target("openai.ChatCompletion.create")
