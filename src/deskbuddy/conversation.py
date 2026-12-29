@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 
 from deskbuddy.core.orchestrator import CoreLimits, DeskBuddyOrchestrator
-from deskbuddy.core.protocols import ChatModel, RobotTransport
+from deskbuddy.core.protocols import ChatModel, Embodiment, RobotTransport
 from deskbuddy.core.types import TransportReply, TurnInput
 from deskbuddy.providers import CloudOpenAI, LocalOpenAICompatible
 from deskbuddy.providers.cloud_budget import BudgetPolicy, CloudBudget
@@ -18,8 +18,11 @@ def create_conversation(
     *,
     client_factory: ClientFactory | None = None,
     transport: RobotTransport | None = None,
+    embodiment: Embodiment | None = None,
 ) -> DeskBuddyOrchestrator:
     """One provider per session. Disabled does not mean an implicit fallback."""
+    if embodiment is not None and isinstance(transport, TranscriptReplyAdapter):
+        raise SettingsError("Choose one speech delivery route, not both")
     timeout = settings.conversation_timeout_seconds
     model: ChatModel
     if settings.model_provider == "local":
@@ -64,6 +67,7 @@ def create_conversation(
             turn_timeout=timeout,
         ),
         transport=transport,
+        embodiment=embodiment,
     )
 
 

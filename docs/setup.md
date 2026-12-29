@@ -370,6 +370,7 @@ must be Larynx's own requirements, not DeskBuddy's new core export. Building it
 from this repository root is not supported. Do not replace its base with a plain
 Python image or claim it has been modernized/tested. TTS restoration belongs to #11.
 
+
 ### Optional guarded OpenAI spending (modern conversation only)
 
 A per-request completion cap is not a monthly budget. To use the guarded modern
@@ -441,3 +442,45 @@ unaffected. Paid live qualification is separate: verify exact project balance,
 current model and tariff first, then use only synthetic text, with a tiny explicit
 token cap and no robot/microphone transcript. The guarded path has offline tests;
 no live provider charge or availability is implied.
+
+## Opt-in aligned speech rehearsal
+
+The modern conversation composition accepts an explicit embodiment dependency.
+The aligned speech slice separates text synthesis, native sample-clock alignment,
+and a rehearsal-only viseme sink. It does not auto-select any device, invoke
+serial/motor commands, capture audio, or replace existing robot speech delivery.
+A composition selecting the legacy reply speech adapter cannot also select an
+embodiment.
+
+An application owner can provide a trusted, fixed local worker invocation,
+an existing absolute bundle directory, and a private pinned voice identity and
+phoneme inventory. Request input is only a bounded text string and request ID.
+The specific worker must emit its typed response, canonical PCM16 mono audio,
+and completion/hash receipt under that request ID. No user-provided model or
+file paths, downloaded weights, serialized Python objects, network fallback,
+or environment-based worker discovery are supported.
+
+The local adapter validates the request and hash-bound audio and native token
+coverage before handing any result to the caller. Duplicate request IDs are
+rejected; only one request may be active per provider instance and bundle root within the process. The current
+implementation is a bounded one-shot process per synthesis, not a warm worker.
+A cancellation, timeout, malformed result or uncertain worker outcome
+quarantines that instance and its bundle root in the process. In a Windows-to-WSL composition, do not instantiate
+a replacement process until the independently bounded Linux worker has stopped. Cross-process ownership remains an explicit single-owner launch requirement.
+
+Explicitly supplied historical two-value mouth lookup data stays outside the
+repository. Nonlexical spans keep their native sample extent, not assumed
+silence. Exact lookup matches and an explicitly supplied historical fallback
+are distinguished. Without a fallback, an unmapped lexical phoneme fails
+before rehearsal begins. No values are claimed as calibrated actuator targets.
+The rehearsal sink receives typed planned frames only while its playback clock
+shows the corresponding interval active; expired intervals are skipped, not
+replayed. Cancellation attempts bounded playback stop and sink rest.
+Actual device playback clock validation, physical motor calibration, sustained
+warm synthesis, and opt-in real conversation remain independent gates.
+
+Deterministic qualification: run the aligned speech tests, the conversation
+composition tests, and the typed orchestrator tests. No hardware or paid call
+is needed. Local evidence for a private retained voice/model and historical
+mapping is not packaged, uploaded, or assumed available in another checkout.
+
