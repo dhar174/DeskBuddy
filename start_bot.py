@@ -1,6 +1,12 @@
 import sys
 
-if "--headless" in sys.argv[1:]:
+if "--robot-conversation" in sys.argv[1:]:
+    from deskbuddy.robot_conversation import main as robot_main
+
+    args = [arg for arg in sys.argv[1:] if arg != "--robot-conversation"]
+    raise SystemExit(robot_main(args))
+
+if any(flag in sys.argv[1:] for flag in ("--headless", "--chat", "--conversation", "--prompt")):
     from deskbuddy.cli import main as headless_main
 
     raise SystemExit(headless_main())
