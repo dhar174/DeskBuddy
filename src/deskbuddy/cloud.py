@@ -1,15 +1,76 @@
-"""One-shot API diagnostic, isolated from the legacy hybrid conversation runtime."""
+"""Explicit one-shot API diagnostic and worker-compatible legacy request adapter."""
 
 from __future__ import annotations
 
 from importlib import import_module
 from typing import Any
 
+from deskbuddy.sdk_environment import AMBIENT_HEADER_ERROR, ambient_headers_configured
 from deskbuddy.settings import Settings, SettingsError
 
 
 class CloudRequestError(RuntimeError):
     """Redacted cloud capability/request failure, distinct from invalid settings."""
+
+
+class LegacyCloudClient:
+    """Lazy per-request synchronous SDK instance for retained LegacyWorker calls.
+
+    The exact legacy model selection and classifier request shape are retained.
+    Retired endpoint/model failures are explicit, not silently routed elsewhere.
+    No mutable SDK globals, implicit retry, proxy or credential environment fallback.
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        self._settings = settings
+
+    def _request(self, *, chat: bool, **kwargs: Any) -> Any:
+        if ambient_headers_configured():
+            raise SettingsError(AMBIENT_HEADER_ERROR)
+        key = self._settings.openai_api_key
+        if key is None:
+            raise SettingsError("OpenAI request requires OPENAI_API_KEY")
+        try:
+            sdk = import_module("openai")
+        except ModuleNotFoundError as error:
+            if error.name != "openai":
+                raise
+            raise CloudRequestError(
+                "Install the OpenAI extra: uv sync --locked --extra cloud"
+            ) from None
+        if not hasattr(sdk, "OpenAI"):
+            raise CloudRequestError(
+                "Install the modern OpenAI extra: uv sync --locked --extra cloud"
+            )
+        httpx = import_module("httpx")
+        if ambient_headers_configured():
+            raise SettingsError(AMBIENT_HEADER_ERROR)
+        try:
+            with httpx.Client(trust_env=False, follow_redirects=False) as http_client:
+                with sdk.OpenAI(
+                    api_key=key.get_secret_value(),
+                    base_url="https://api.openai.com/v1",
+                    timeout=30,
+                    max_retries=0,
+                    organization="",
+                    project="",
+                    http_client=http_client,
+                ) as client:
+                    resource = client.chat.completions if chat else client.completions
+                    result = resource.create(**kwargs)
+                    dump = getattr(result, "model_dump", None)
+                    return dump() if callable(dump) else result
+        except Exception as error:
+            # No SDK body, credentials, endpoint or private prompt echoed.
+            raise CloudRequestError(
+                f"OpenAI request failed ({type(error).__name__}); check credentials, model and network"
+            ) from None
+
+    def chat_create(self, **kwargs: Any) -> Any:
+        return self._request(chat=True, **kwargs)
+
+    def completion_create(self, **kwargs: Any) -> Any:
+        return self._request(chat=False, **kwargs)
 
 
 def _extract_content(response: Any) -> str:
@@ -29,32 +90,12 @@ def _extract_content(response: Any) -> str:
 
 
 def request_reply(settings: Settings, prompt: str) -> str:
-    """Make one explicitly requested OpenAI call, without importing local models.
-
-    This diagnostic has no conversation history, classifiers or robot actions.
-    Credentials are passed per request rather than stored in mutable SDK globals.
-    """
+    """Explicit single API diagnostic; no history, classifiers or robot actions."""
     if settings.model_provider != "openai" or settings.openai_api_key is None:
         raise SettingsError("API diagnostic requires model_provider=openai and OPENAI_API_KEY")
     if not prompt.strip():
         raise SettingsError("API diagnostic prompt must not be blank")
-    try:
-        sdk = import_module("openai")
-    except ModuleNotFoundError as error:
-        if error.name != "openai":
-            raise
-        raise CloudRequestError(
-            "Install the OpenAI extra: uv sync --locked --extra cloud"
-        ) from None
-    try:
-        response = sdk.ChatCompletion.create(
-            model=settings.openai_model,
-            messages=[{"role": "user", "content": prompt}],
-            api_key=settings.openai_api_key.get_secret_value(),
-            request_timeout=30,
-        )
-    except sdk.error.OpenAIError as error:
-        raise CloudRequestError(
-            f"OpenAI request failed ({type(error).__name__}); check credentials, model and network"
-        ) from None
+    response = LegacyCloudClient(settings).chat_create(
+        model=settings.openai_model, messages=[{"role": "user", "content": prompt}]
+    )
     return _extract_content(response)

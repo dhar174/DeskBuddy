@@ -2,7 +2,11 @@
 # Environment variables override this table. Keep credentials in the environment.
 [deskbuddy]
 model_provider = "disabled" # disabled | local | openai; openai requires OPENAI_API_KEY
-local_model_endpoint = "http://127.0.0.1:11434" # future adapter contract only
+local_model_endpoint = "http://127.0.0.1:11434" # OpenAI-compatible base URL
+# local_model_id = "your-server-model" # required for explicit modern local conversation
+# local_model_api_key = "" # use DESKBUDDY_LOCAL_MODEL_API_KEY if needed
+conversation_timeout_seconds = 60.0
+# conversation_system_prompt = "You are Cooper, a friendly AI robot assistant."
 openai_model = "gpt-3.5-turbo"
 medium_model_id = "PygmalionAI/pygmalion-350m"
 fast_model_id = "microsoft/DialoGPT-large"

@@ -11,7 +11,7 @@ from transformers import AutoTokenizer, AutoModel
 import torch.nn.functional as F
 import torch
 import json
-import BotCortex
+from deskbuddy.legacy_adapter import LegacyHelperDependencies
 from deskbuddy.settings import load_settings
 
 # from transformers import BlipProcessor, BlipForQuestionAnswering
@@ -26,7 +26,16 @@ from transformers import (
 )
 import asyncio
 
-accelerator = BotCortex.Accelerator
+_runtime = None
+
+def configure_runtime(dependencies: LegacyHelperDependencies):
+    global _runtime
+    _runtime = dependencies
+
+def _dependencies():
+    if _runtime is None:
+        raise RuntimeError("Legacy helper runtime has not been configured")
+    return _runtime
 # Define the arguments to the function
 question_answerer = None
 visionQA_processor = None
@@ -127,7 +136,6 @@ async def load_models():
     global search_model
     # global qgen_tokenizer
     # global qgen_model
-    global accelerator
 
     settings = load_settings()
     print("loading helper models")
@@ -164,18 +172,18 @@ async def load_models():
 
 
 async def is_question(txt):
-    model = BotCortex.isquestion_model
-    tokenizer = BotCortex.isquestion_tokenizer
-    return await BotCortex.run_legacy_stage(
+    model = _dependencies().model("isquestion_model")
+    tokenizer = _dependencies().model("isquestion_tokenizer")
+    return await _dependencies().run_stage(
         lambda: _is_question_sync(txt, model, tokenizer)
     )
 
 
 
 async def is_chat_or_command(txt):
-    classifier = BotCortex.nli_classifier
+    classifier = _dependencies().model("nli_classifier")
     candidate_labels = ["command", "conversation", "request", "other"]
-    label = await BotCortex.run_legacy_stage(
+    label = await _dependencies().run_stage(
         lambda: _best_nli_label_sync(txt, candidate_labels, classifier)
     )
     return label == "request" or label == "command"
@@ -191,9 +199,9 @@ async def is_personal(txt):
         or str("What are you") in txt
     ):
         return False
-    classifier = BotCortex.nli_classifier
+    classifier = _dependencies().model("nli_classifier")
     candidate_labels = ["personal question", "knowledge question"]
-    label = await BotCortex.run_legacy_stage(
+    label = await _dependencies().run_stage(
         lambda: _best_nli_label_sync(txt, candidate_labels, classifier)
     )
     return label == "personal question"
@@ -217,7 +225,7 @@ async def determine_question_context():
 
 async def answer_question_based_on_context(txt, context):
     answerer = question_answerer
-    return await BotCortex.run_legacy_stage(
+    return await _dependencies().run_stage(
         lambda: _answer_question_based_on_context_sync(txt, context, answerer)
     )
 
@@ -225,8 +233,8 @@ async def answer_question_based_on_context(txt, context):
 
 
 async def needs_follow_up(txt):
-    classifier = BotCortex.nli_classifier
-    return await BotCortex.run_legacy_stage(
+    classifier = _dependencies().model("nli_classifier")
+    return await _dependencies().run_stage(
         lambda: _needs_follow_up_sync(txt, classifier)
     )
 
@@ -241,7 +249,7 @@ async def interpret_command(text):
     model = command_model
     tokenizer = command_tokenizer
     torch_module = torch
-    return await BotCortex.run_legacy_stage(
+    return await _dependencies().run_stage(
         lambda: _interpret_command_sync(text, model, tokenizer, torch_module)
     )
 
@@ -316,27 +324,27 @@ patch_size = 16  # pixels
 
 
 async def is_requesting_image(txt):
-    if BotCortex.local_only_mode:
-        classifier = BotCortex.nli_classifier
+    if _dependencies().is_local_only():
+        classifier = _dependencies().model("nli_classifier")
         candidate_labels = [
             "a request for a drawing or image",
             "something else",
         ]
-        label = await BotCortex.run_legacy_stage(
+        label = await _dependencies().run_stage(
             lambda: _best_nli_label_sync(txt, candidate_labels, classifier)
         )
         return label == "a request for a drawing or image"
-    return await BotCortex.is_requesting_SD(txt)
+    return await _dependencies().request_image(txt)
 
 
 
 async def is_visual_question(txt):
-    classifier = BotCortex.nli_classifier
+    classifier = _dependencies().model("nli_classifier")
     candidate_labels = [
         "question requiring vision to answer",
         "question not requiring vision to answer",
     ]
-    label = await BotCortex.run_legacy_stage(
+    label = await _dependencies().run_stage(
         lambda: _best_nli_label_sync(txt, candidate_labels, classifier)
     )
     return label == "question requiring vision to answer"
@@ -483,9 +491,9 @@ async def is_visual_question(txt):
 
 
 async def command_type(txt):
-    classifier = BotCortex.command_classifier
-    tokenizer = BotCortex.command_tokenizer
-    return await BotCortex.run_legacy_stage(
+    classifier = _dependencies().model("command_classifier")
+    tokenizer = _dependencies().model("command_tokenizer")
+    return await _dependencies().run_stage(
         lambda: _command_type_sync(txt, classifier, tokenizer)
     )
 

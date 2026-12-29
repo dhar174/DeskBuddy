@@ -1,3 +1,46 @@
+# DeskBuddy architecture
+
+## Modern session path (#7/#8)
+
+```mermaid
+flowchart TD
+    UI["Explicit chat/interactive CLI"] --> Compose["Settings-based composition"]
+    Robot["Existing robot poll + ACK"] --> Adapter["TranscriptReplyAdapter"]
+    Adapter --> Core["DeskBuddyOrchestrator"]
+    Compose --> Core
+    Core --> State["Bounded immutable per-session state"]
+    Core --> Chat["ChatModel protocol"]
+    Chat --> Local["Local OpenAI-compatible HTTP"]
+    Chat --> Cloud["Explicit cloud OpenAI"]
+    Core -. opt-in .-> Seams["Memory, vision, tool-data, embodiment protocols"]
+    Core --> Adapter
+    Adapter --> Reply["Existing reply speech command"]
+```
+
+The typed core owns generation, context assembly, committed user/assistant
+pairs, cancellation and provider lifetime. It is independent of the legacy
+GUI, Torch, hardware SDKs and model weights. Each explicit session creates
+one lazy provider; no automatic fallback, global API key or model download.
+The modern persona is configuration, not model-generation code. Both provider
+streaming and nonstreaming paths publish only a complete successful turn.
+
+Robot integration is deliberately limited to the existing authenticated
+transcript poll/ACK and reply speech commands. The adapter maps that reply
+to one speech command after commit; it does not enable extra embodiment,
+tools, camera, memory or wire capabilities. The diagnostic and offline
+bootstrap remain separate entry points.
+
+The retained GUI tiers are routed through `legacy_adapter.legacy_reply`.
+Legacy helpers bind explicit callback dependencies and no longer import
+BotCortex. Their mutable model lifecycle and old model-specific logic remain
+behind the legacy path; migration of individual classifier/vision models,
+durable modern memory and real hardware qualification are separate work.
+Legacy cloud requests use a lazily constructed instance-based SDK adapter on
+the worker; the old classifier model IDs stay explicit, with no silent
+replacement. See [setup](docs/setup.md) for commands and configuration.
+
+## Retained legacy application (historical view)
+
 ```mermaid
 graph TD
     User["User"] -- "Speaks to Picoh" --> Picoh_HW["Picoh Hardware (Physical Robot)"]

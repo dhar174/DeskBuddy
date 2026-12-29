@@ -22,6 +22,8 @@ from pydantic import (
     model_validator,
 )
 
+from deskbuddy.persona import DEFAULT_SYSTEM_PROMPT
+
 
 class SettingsError(ValueError):
     """Actionable configuration error safe to display without secret values."""
@@ -42,6 +44,10 @@ class Settings(BaseModel):
 
     model_provider: Literal["disabled", "local", "openai"] = "disabled"
     local_model_endpoint: str = "http://127.0.0.1:11434"
+    local_model_id: str | None = None
+    local_model_api_key: SecretStr | None = Field(default=None, repr=False)
+    conversation_system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT, max_length=8000)
+    conversation_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     openai_model: str = "gpt-3.5-turbo"
     openai_api_key: SecretStr | None = Field(default=None, repr=False)
     medium_model_id: str = "PygmalionAI/pygmalion-350m"
@@ -114,6 +120,7 @@ class Settings(BaseModel):
         "robot_host",
         "robot_bind_address",
         "openai_model",
+        "conversation_system_prompt",
         "medium_model_id",
         "fast_model_id",
         "small_model_id",
@@ -139,11 +146,18 @@ class Settings(BaseModel):
             raise ValueError("must not be blank")
         return value.strip()
 
-    @field_validator("openai_api_key", "robot_auth_secret", mode="before")
+    @field_validator("openai_api_key", "local_model_api_key", "robot_auth_secret", mode="before")
     @classmethod
     def empty_secret(cls, value: Any) -> Any:
         if isinstance(value, SecretStr):
             value = value.get_secret_value()
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
+
+    @field_validator("local_model_id", mode="before")
+    @classmethod
+    def optional_model_name(cls, value: Any) -> Any:
         if isinstance(value, str):
             return value.strip() or None
         return value

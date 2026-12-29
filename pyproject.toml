@@ -22,8 +22,8 @@ Repository = "https://github.com/dhar174/DeskBuddy"
 Issues = "https://github.com/dhar174/DeskBuddy/issues"
 
 [project.optional-dependencies]
-# Keep the module-level Completion/ChatCompletion API until the cloud migration.
-cloud = ["openai==0.28.1"]
+# Both local HTTP and cloud use the instance-based SDK.
+cloud = ["openai>=1.68,<3"]
 # Compatibility ranges retain GPT-J APIs; this issue does not replace the runtime.
 local = [
     "torch==2.4.1",

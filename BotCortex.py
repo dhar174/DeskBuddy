@@ -68,7 +68,8 @@ import transformers
 import numpy as np
 import sklearn
 from transformers import GitVisionConfig, GitForCausalLM, GitProcessor
-import openai
+from deskbuddy.cloud import LegacyCloudClient
+from deskbuddy.legacy_adapter import LegacyHelperDependencies
 
 _question_bank_warning_lock = threading.Lock()
 _question_bank_warning_reasons = {}
@@ -419,8 +420,6 @@ async def load_all_models(button_text, local_only):
         settings.require_path("checkpoint_dir")
         settings.require_path("tokenizer_dir")
     settings.prepare_directories()
-    if provider == "openai":
-        openai.api_key = settings.openai_api_key.get_secret_value()
     if button_text == "Large" or (provider == "openai" and button_text == "Medium"):
         deepspeed.init_distributed("nccl")
     local_only_mode = local_only
@@ -1721,7 +1720,7 @@ def _generate_follow_up_sync(text, model_snapshot, tokenizer_snapshot):
 
 
 def _openai_chat_sync(client, model_name, messages):
-    response = client.ChatCompletion.create(
+    response = client.chat_create(
         model=model_name, messages=[dict(message) for message in messages]
     )
     return legacy_history.extract_openai_chat_content(response)
@@ -1757,7 +1756,7 @@ def _visual_question_cloud_sync(text, client, model_name):
         )
         prompt.append("Response: " + example)
     prompt.append(user_text)
-    response = client.Completion.create(
+    response = client.completion_create(
         prompt="\n".join(prompt), model=model_name
     )
     output = response["choices"][0]["text"]
@@ -1921,12 +1920,13 @@ def _save_history_export_sync(settings, summary, verbatim, stop):
 
 
 async def is_visual_q(txt):
-    client = openai
-    return await run_legacy_stage(
-        lambda: _visual_question_cloud_sync(
-            txt, client, load_settings().completion_model_id
+    def classify():
+        settings = load_settings()
+        return _visual_question_cloud_sync(
+            txt, LegacyCloudClient(settings), settings.completion_model_id
         )
-    )
+
+    return await run_legacy_stage(classify)
 
 
 
@@ -1974,10 +1974,11 @@ async def get_follow_up_question(txt, history, *, commit_history=False):
     if not messages or messages[-1] != current_user_message:
         messages.append(current_user_message)
     messages.insert(0, system_message)
-    client = openai
     try:
         question = await run_legacy_stage(
-            lambda: _openai_chat_sync(client, _openai_model_name(), tuple(messages))
+            lambda: _openai_chat_sync(
+                LegacyCloudClient(load_settings()), _openai_model_name(), tuple(messages)
+            )
         )
     except asyncio.CancelledError:
         raise
@@ -2522,10 +2523,11 @@ async def talk_medium_API_with_history(text):
             "content": "The assistant's job is to reword the given text to make it sound more interesting and to be worded with a relatable and friendly but casual tone, keeping all facts and details the same, as if responding to a direct question.",
         }
         messages.insert(0, reword_system_message)
-        client = openai
         try:
             out = await run_legacy_stage(
-                lambda: _openai_chat_sync(client, model_name, tuple(messages))
+                lambda: _openai_chat_sync(
+                    LegacyCloudClient(load_settings()), model_name, tuple(messages)
+                )
             )
         except asyncio.CancelledError:
             raise
@@ -2564,10 +2566,11 @@ async def talk_medium_API_with_history(text):
         normalized_snapshot, system_message=system_message
     )
     messages.append(current_user_message)
-    client = openai
     try:
         out = await run_legacy_stage(
-            lambda: _openai_chat_sync(client, model_name, tuple(messages))
+            lambda: _openai_chat_sync(
+                LegacyCloudClient(load_settings()), model_name, tuple(messages)
+            )
         )
     except asyncio.CancelledError:
         raise
@@ -2855,12 +2858,13 @@ visionQA_model = None
 
 
 async def is_requesting_SD(txt):
-    client = openai
-    return await run_legacy_stage(
-        lambda: _request_image_cloud_sync(
-            txt, client, load_settings().sd_classifier_model_id
+    def classify():
+        settings = load_settings()
+        return _request_image_cloud_sync(
+            txt, LegacyCloudClient(settings), settings.sd_classifier_model_id
         )
-    )
+
+    return await run_legacy_stage(classify)
 
 
 
@@ -2987,6 +2991,17 @@ async def answer_visual_question(question):
         stop.set()
         raise
 
+
+
+# Bind explicit dependencies only after all callbacks exist; helpers has no import cycle.
+helpers.configure_runtime(
+    LegacyHelperDependencies(
+        model=lambda name: globals()[name],
+        run_stage=run_legacy_stage,
+        is_local_only=lambda: local_only_mode,
+        request_image=is_requesting_SD,
+    )
+)
 
 
 if __name__ == "__main__":

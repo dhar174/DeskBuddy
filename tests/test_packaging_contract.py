@@ -215,7 +215,12 @@ def test_environment_example_matches_the_settings_schema_and_has_no_credentials(
     }
 
     assert required <= example.keys()
-    assert "API_KEY=" not in example_text.replace("OPENAI_API_KEY=", "")
+    expected_key_fields = {"OPENAI_API_KEY", "DESKBUDDY_LOCAL_MODEL_API_KEY"}
+    assert {k for k in example if k.endswith("API_KEY")} == expected_key_fields
+    assert all(example[k] in {None, ""} for k in expected_key_fields)
+    assert "API_KEY=" not in example_text.replace("OPENAI_API_KEY=", "").replace(
+        "DESKBUDDY_LOCAL_MODEL_API_KEY=", ""
+    )
     assert example["OPENAI_API_KEY"] in {None, ""}
     assert example["DESKBUDDY_ROBOT_AUTH_SECRET"] in {None, ""}
     normalized = example_text.replace("\\", "/").lower()

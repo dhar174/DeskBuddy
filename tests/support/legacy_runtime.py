@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from deskbuddy import legacy_history, question_bank
+from deskbuddy.legacy_adapter import LegacyHelperDependencies, legacy_reply
 from deskbuddy.legacy_worker import LegacyWorker, WorkerBusyError, WorkerClosedError
 from deskbuddy.settings import Settings, SettingsError
 from tests.support.fakes import (
@@ -191,7 +192,12 @@ def load_helpers_runtime(
         HELPERS_PATH,
         helper_names,
         {
-            "BotCortex": fake_cortex,
+            "_dependencies": lambda: LegacyHelperDependencies(
+                model=lambda name: getattr(fake_cortex, name),
+                run_stage=fake_cortex.run_legacy_stage,
+                is_local_only=lambda: fake_cortex.local_only_mode,
+                request_image=fake_cortex.is_requesting_SD,
+            ),
             "torch": torch_module or FakeTorch(),
             "question_answerer": question_answerer
             or (lambda **_kw: {"answer": "Paris", "score": 0.9, "start": 0, "end": 5}),
@@ -451,6 +457,7 @@ def load_botcortex_runtime(
         "save_history_summary": fake_save_summary,
         "helpers": fake_helpers,
         "openai": fake_openai,
+        "LegacyCloudClient": lambda settings: fake_openai,
         "deepspeed": fake_deepspeed,
         "AutoTokenizer": fake_auto_tok,
         "AutoModelForSeq2SeqLM": fake_seq2seq,
@@ -551,12 +558,13 @@ def load_botcortex_runtime(
         ns["load_qdict_from_json"] = recorded_load_qdict
         ns["save_qdict_to_json"] = recorded_save_qdict
 
-    # Keep a live proxy so helper calls observe routing state mutations.
-    class _LiveCortexProxy:
-        def __getattr__(self, item: str) -> Any:
-            return ns[item]
-
-    helpers_ns["BotCortex"] = _LiveCortexProxy()
+    # Inject live callback getters so helper calls observe routing state mutations.
+    helpers_ns["_dependencies"] = lambda: LegacyHelperDependencies(
+        model=lambda name: ns[name],
+        run_stage=ns["run_legacy_stage"],
+        is_local_only=lambda: ns["local_only_mode"],
+        request_image=ns["is_requesting_SD"],
+    )
     return ns, rec
 
 
@@ -580,7 +588,7 @@ def load_start_bot_dispatch(
     ns = extract_module_functions(
         START_BOT_PATH,
         {"dispatch_reply"},
-        {"BotCortex": fake_cortex},
+        {"BotCortex": fake_cortex, "legacy_reply": legacy_reply},
     )
     return ns["dispatch_reply"], rec, fake_cortex
 
@@ -645,6 +653,7 @@ def load_start_bot_main(
                 }
             ),
             "helpers": SimpleNamespace(load_models=skip_helper_startup),
+            "legacy_reply": legacy_reply,
             "rc": robot_client,
             "asyncio": SimpleNamespace(
                 sleep=yield_without_delay, TimeoutError=asyncio.TimeoutError
