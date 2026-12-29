@@ -24,8 +24,11 @@ point: `uv run --no-sync python start_bot.py --headless`.
 
 The `src/deskbuddy` package is the incremental configuration/bootstrap boundary.
 The legacy GUI and inference modules remain at the repository root for later
-architecture work (#7). A core install proves configuration and importability;
-the full 2023 robot demonstration still requires the optional subsystems described below.
+architecture work (#7). A core install proves configuration and importability,
+not conversational inference or an interactive assistant. For a reproducible,
+CPU-only demonstration of configuration validation and the authenticated robot
+transport with mocked hardware, see the [offline demonstration](docs/testing.md#five-minute-offline-demonstration).
+The full 2023 robot demonstration still requires the optional subsystems described below.
 
 ### Configuration
 
@@ -99,9 +102,12 @@ ordinary headless validation makes no API call. Offline tests mock this request.
 The legacy GUI is launched with `uv run --no-sync python start_bot.py` only after
 installing its documented extras and model assets. `activateBuddy.ps1 -Headless`
 is portable and safe for baseline validation. The default PowerShell launcher is
-explicitly legacy and starts the Windows robot server. Its transport and the Unix
-client retain the old RPC implementation until #4 lands; secret/timeout fields
-are a shared contract, with enforcement owned by #4.
+explicitly legacy and starts the Windows robot server. Issue #4 replaced the
+pickle RPC in the desktop client and retained robot server adapters with
+[length-framed, authenticated, typed JSON](#authenticated-robot-transport-protocol).
+Both peers require the same nonempty shared secret; the client's target host and
+the server's bind address are configured independently. Run the offline
+transport demonstration before attempting a configured hardware startup.
 
 The old `requirements.txt` freeze has been replaced with a generated, hash-pinned
 **core dependency export**; uv plus `uv.lock` is the development authority. Do not
@@ -241,7 +247,8 @@ DeskBuddy uses a length-framed, HMAC-SHA256 authenticated, typed JSON transport 
 - **Serialization**: Non-executable JSON serialization (`json.dumps`/`json.loads`). No Python object pickling, eval, or exec.
 - **Envelope Schemas**:
   - `RobotRequest`:
-    - `request_id`: Unique identifier (UUID4 string)
+    - `request_id`: Nonempty request identifier (generated as UUID4 by the client;
+      transcript commands require canonical UUIDs)
     - `protocol_version`: `"1.0"`
     - `timestamp`: Unix epoch float seconds
     - `command`: Command name string
@@ -250,9 +257,11 @@ DeskBuddy uses a length-framed, HMAC-SHA256 authenticated, typed JSON transport 
   - `RobotResponse`:
     - `request_id`: Correlated request identifier (or null if unparseable)
     - `protocol_version`: `"1.0"`
+    - `timestamp`: Unix epoch float seconds
     - `ok`: Boolean status flag
-    - `result`: Command output on success
-    - `error`: Structured error object `{"code": "<error_code>", "message": "<sanitized_detail>"}` on failure
+    - `result`: Command output on success (null on failure)
+    - `error`: Structured error object `{"code": "<error_code>", "message": "<sanitized_detail>"}` on failure (null on success)
+    - `auth`: `{"scheme": "hmac-sha256", "signature": "<hex-digest>"}`
 
 ## Machine-Readable Error Codes
 
@@ -281,12 +290,12 @@ Communication between the DeskBuddy client and robot server is cryptographically
   where `status` is `"1"` on success and `"0"` on failure.
 
 Key security guarantees:
-- Domain separation prevents cross-protocol reflection attacks (requests cannot be replayed as responses or vice versa).
-- Constant-time HMAC comparison prevents timing attacks (`hmac.compare_digest`).
-- Bounded clock drift window (default: 30s) prevents replay of expired messages.
-- Server-side TTL-aware replay cache (`ReplayCache`) prevents duplicate command execution.
+- Request and response HMACs use distinct signing domains to reject cross-protocol reflection.
+- HMAC digests are compared with `hmac.compare_digest`.
+- The clock-skew window (default: 30s) rejects expired or excessively future-dated messages.
+- The bounded, in-memory, TTL-aware `ReplayCache` rejects repeated authenticated request IDs while those IDs remain in the cache (default capacity 10,000; retention based on twice the clock-skew window). Eviction, restart, or a new request ID can remove that protection; this is not a durable exactly-once execution guarantee.
 - **Fail Closed on Startup**: The server strictly requires a non-empty shared secret (`robot_auth_secret`) and will abort startup before binding to a network port if unconfigured.
-- **HMAC Scope & Confidentiality**: HMAC-SHA256 guarantees authenticity and message integrity, preventing unauthorized command injection, tampering, and replay. However, HMAC **does not encrypt traffic payloads**. For multi-host deployments over non-local networks, traffic must be routed over a trusted private network, VPN, or SSH tunnel to ensure confidentiality.
+- **HMAC Scope & Confidentiality**: HMAC-SHA256 authenticates messages and checks integrity when the shared secret is protected; replay protection has the limits described above. HMAC **does not encrypt traffic payloads**. For multi-host deployments over non-local networks, traffic must be routed over a trusted private network, VPN, or SSH tunnel to ensure confidentiality.
 - **Ambiguous Execution Semantics (`ExecutionOutcomeUnknown`)**:
   - A network timeout or connection reset after a command frame was transmitted does **not** prove that a physical robot action did not execute.
   - Distinguishes definitively unsent requests (ordinary `TransportError`) from uncertain execution (`ExecutionOutcomeUnknown`).
@@ -341,7 +350,8 @@ Unrestricted dynamic dispatch (`getattr(MyFunctions, ...)`) has been completely 
 
 - **Default Binding**: The server binds to `127.0.0.1` (loopback) by default. It must NOT be exposed directly to the public Internet.
 - **LAN Multi-Host Deployment**: When DeskBuddy and Picoh run on separate machines across a local network:
-  - Configure `DESKBUDDY_ROBOT_BIND_ADDRESS` (or `DESKBUDDY_ROBOT_HOST`) to the server's private LAN IP on the host running `buddy1.py`.
+  - Set `DESKBUDDY_ROBOT_BIND_ADDRESS` to the intended private bind interface on the server host running `buddy1.py`.
+  - Set `DESKBUDDY_ROBOT_HOST` to the server's reachable private address on the client host. This client setting does not select the server's bind interface.
   - Ensure traffic is routed over a secure private network, VPN, or SSH tunnel (HMAC provides authentication and integrity, not encryption).
   - Set a cryptographically strong shared secret via `DESKBUDDY_ROBOT_AUTH_SECRET`.
 
@@ -382,10 +392,13 @@ Per the PR #29 and Issue #5 architecture baseline, the built `deskbuddy` distrib
 
 ## Running Transport Tests
 
-Unit, negative, and integration tests do not require physical robot hardware (safe mocks and ephemeral ports are utilized):
-```bash
-python -m pytest tests/ -v
-```
+Unit, negative, and integration tests use fake hardware and authenticated sockets
+on OS-assigned loopback ports. For exact commands using the locked core/dev
+installation, follow the [five-minute offline demonstration](docs/testing.md#five-minute-offline-demonstration).
+It covers headless startup, request/response authentication, framing, replay
+rejection, transcript IDs and acknowledgement, and mock speech dispatch. The
+[full Gate 1 suite](docs/testing.md#gate-1-developer-checks) provides wider CPU
+contract evidence; neither substitutes for measured runtime or physical hardware qualification.
 
 
 
