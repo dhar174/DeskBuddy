@@ -77,12 +77,21 @@ class Settings(BaseModel):
     device: Literal["auto", "cpu", "cuda", "mps"] = "auto"
     gpu_memory_limit: str | None = None
     cpu_memory_limit: str | None = None
+    max_history_messages: int = Field(default=20, ge=2)
+    max_history_chars: int = Field(default=8000, ge=100)
+    history_checkpoint_turns: int = Field(default=10, ge=1)
 
-    @field_validator("robot_port", mode="before")
+    @field_validator(
+        "robot_port",
+        "max_history_messages",
+        "max_history_chars",
+        "history_checkpoint_turns",
+        mode="before",
+    )
     @classmethod
     def port_is_integer(cls, value: Any) -> Any:
         if isinstance(value, bool) or isinstance(value, float):
-            raise ValueError("must be an integer from 1 to 65535")
+            raise ValueError("must be an integer")
         return value
 
     @field_validator("checkpoint_dir", "tokenizer_dir", "offload_dir", mode="before")

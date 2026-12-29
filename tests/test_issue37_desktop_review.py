@@ -115,13 +115,13 @@ async def test_blank_follow_up_does_not_commit_empty_exchange() -> None:
         question = await cortex["get_follow_up_question"]("Hello", list(before))
         assert question == "" and history == before
         answer = await cortex["talk_medium_API_with_history"]("Hello")
-        assert answer == " Good to hear."
+        assert answer == "Good to hear."
         assert cortex["history_nonlocal"] is history
         assert history[0]["role"] == "system"
-        assert history[1 : len(before) + 1] == before
-        assert len(history) == len(before) + 3
-        assert history[-2]["content"] == "User:Hello"
-        assert history[-1]["content"] == answer
+        assert history[1 : len(before)] == before[1:]
+        assert len(history) == len(before) + 2
+        assert history[-2] == {"role": "user", "content": "Hello"}
+        assert history[-1] == {"role": "assistant", "content": answer}
     finally:
         cortex["shutdown_workers"]()
 

@@ -152,8 +152,11 @@ async def test_local_generation_is_responsive_cancel_safe_and_reusable(
 
         reply = await cortex["talk_history"]("Second turn after release")
         assert reply == "LOCAL_MODEL_REPLY"
-        assert cortex["history"] == before["history"] + ["Second turn after release"]
-        assert cortex["count_index"] == before["count_index"]
+        assert cortex["history"] == [entry.strip() for entry in before["history"]] + [
+            "Human: Second turn after release",
+            "Cooper: LOCAL_MODEL_REPLY",
+        ]
+        assert cortex["count_index"] == before["count_index"] + 1
     finally:
         gate.release.set()
         cortex["shutdown_workers"]()
@@ -306,6 +309,56 @@ async def test_cancelled_cloud_turn_is_not_committed_or_spoken_and_loopback_reco
                 first_cortex["shutdown_workers"]()
 
 
+async def test_speaker_marker_only_cloud_reply_is_not_spoken_and_next_turn_recovers(
+    monkeypatch: pytest.MonkeyPatch, ephemeral_server_config: Any, tmp_path: Path
+) -> None:
+    captured: list[dict[str, Any]] = []
+    real_loader = load_botcortex_runtime
+    prior_history: list[dict[str, str]] = []
+    settings = Settings(data_dir=tmp_path, cache_dir=tmp_path / "cache")
+
+    def capture_runtime(**kwargs: Any) -> tuple[dict[str, Any], CallRecorder]:
+        cortex, recorder = real_loader(**kwargs)
+        captured.append(cortex)
+        prior_history.extend(copy.deepcopy(cortex["history_nonlocal"]))
+        cortex["count_index"] = 9
+        return cortex, recorder
+
+    monkeypatch.setattr(
+        "tests.test_conversation_robot_integration.load_botcortex_runtime", capture_runtime
+    )
+
+    def chat_reply(kwargs: dict[str, Any]) -> str:
+        current = kwargs["messages"][-1]["content"]
+        if "First empty turn" in current:
+            return "Cooper:"
+        return "Keep this literal User: token and Response: value"
+
+    sdk = FakeOpenAISDK(chat_reply=chat_reply, completion_reply="False")
+    async with conversation_server(
+        monkeypatch, ephemeral_server_config, legacy_server=False
+    ) as flow:
+        await flow.run(
+            ["First empty turn", "Second valid turn"],
+            local_only=False,
+            is_question=False,
+            openai_sdk=sdk,
+            settings=settings,
+        )
+        assert flow.received_replies == ["Keep this literal User: token and Response: value"]
+        assert flow.spoken == flow.received_replies
+        cortex = captured[0]
+        assert cortex["count_index"] == 0
+        assert cortex["history_nonlocal"][1:-2] == prior_history[1:]
+        assert cortex["history_nonlocal"][-2:] == [
+            {"role": "user", "content": "Second valid turn"},
+            {"role": "assistant", "content": "Keep this literal User: token and Response: value"},
+        ]
+        saved = (tmp_path / "history_verbatim.txt").read_text()
+        assert "Second valid turn" in saved
+        assert "First empty turn" not in saved
+
+
 def _checkpoint_runtime(
     monkeypatch: pytest.MonkeyPatch,
     *,
@@ -361,6 +414,57 @@ async def test_cancelled_history_export_does_not_publish_or_commit_turn_content(
         cortex["shutdown_workers"]()
 
 
+@pytest.mark.parametrize("destination_name", ["history_summary.txt", "history_verbatim.txt"])
+async def test_cancel_during_authorized_replace_keeps_existing_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, destination_name: str
+) -> None:
+    settings = Settings(data_dir=tmp_path, cache_dir=tmp_path / "cache")
+    summary_path = tmp_path / "history_summary.txt"
+    verbatim_path = tmp_path / "history_verbatim.txt"
+    summary_path.write_text("existing-summary|", encoding="utf-8")
+    verbatim_path.write_text("existing-history", encoding="utf-8")
+    cortex, _recorder, worker = _checkpoint_runtime(monkeypatch, settings=settings)
+    before = _turn_state(cortex)
+    checkpoint_consumed = {**before, "count_index": 0}
+    gate = ThreadGate()
+    real_replace = cortex["os"].replace
+
+    def gated_replace(source: Any, destination: Any) -> None:
+        if Path(destination).name == destination_name:
+            gate.call(real_replace, source, destination)
+        else:
+            real_replace(source, destination)
+
+    monkeypatch.setattr(cortex["os"], "replace", gated_replace)
+    turn = asyncio.create_task(cortex["talk_history"]("Authorized checkpoint turn"))
+    try:
+        await _assert_loop_progresses_while_blocked(turn, gate, worker)
+        job = _current_job(worker)
+        if destination_name == "history_verbatim.txt":
+            assert summary_path.read_text() == "existing-summary|checkpoint summary"
+        else:
+            assert summary_path.read_text() == "existing-summary|"
+        assert verbatim_path.read_text() == "existing-history"
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+        assert _turn_state(cortex) == checkpoint_consumed
+        gate.release.set()
+        await _wait_for_job_completion(job)
+        # #37 explicitly permits a write authorized before cancellation to finish,
+        # but the cancelled worker must not authorize a subsequent write.
+        if destination_name == "history_verbatim.txt":
+            assert "Authorized checkpoint turn" in verbatim_path.read_text()
+        else:
+            assert verbatim_path.read_text() == "existing-history"
+        assert summary_path.read_text() == "existing-summary|checkpoint summary"
+        assert _turn_state(cortex) == checkpoint_consumed
+        assert not worker.busy
+    finally:
+        gate.release.set()
+        cortex["shutdown_workers"]()
+
+
 async def test_successful_history_checkpoint_publishes_summary_then_committed_history(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -387,7 +491,10 @@ async def test_successful_history_checkpoint_publishes_summary_then_committed_hi
         assert (tmp_path / "history_verbatim.txt").read_text(encoding="utf-8") == "\n".join(
             cortex["history"]
         )
-        assert "Published checkpoint turn" in cortex["history"][-1]
+        assert cortex["history"][-2:] == [
+            "Human: Published checkpoint turn",
+            "Cooper: LOCAL_MODEL_REPLY",
+        ]
         assert cortex["count_index"] == 0
     finally:
         cortex["shutdown_workers"]()

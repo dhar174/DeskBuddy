@@ -527,3 +527,48 @@ def test_malformed_robot_configuration_fails_closed_without_silent_defaults(
 ) -> None:
     with pytest.raises(SettingsError):
         load_settings(environ={env_var: bad_value})
+
+
+def test_history_policy_defaults_and_env_overrides(
+    app_roots: tuple[Path, Path, Path],
+) -> None:
+    defaults = load_settings(environ={})
+    assert defaults.max_history_messages == 20
+    assert defaults.max_history_chars == 8000
+    assert defaults.history_checkpoint_turns == 10
+
+    configured = load_settings(
+        environ={
+            "DESKBUDDY_MAX_HISTORY_MESSAGES": "12",
+            "DESKBUDDY_MAX_HISTORY_CHARS": "4096",
+            "DESKBUDDY_HISTORY_CHECKPOINT_TURNS": "5",
+        }
+    )
+    assert configured.max_history_messages == 12
+    assert configured.max_history_chars == 4096
+    assert configured.history_checkpoint_turns == 5
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("max_history_messages", 1),
+        ("max_history_messages", 0),
+        ("max_history_messages", -4),
+        ("max_history_messages", True),
+        ("max_history_messages", 4.5),
+        ("max_history_chars", 99),
+        ("max_history_chars", 0),
+        ("max_history_chars", False),
+        ("max_history_chars", 500.5),
+        ("history_checkpoint_turns", 0),
+        ("history_checkpoint_turns", -1),
+        ("history_checkpoint_turns", True),
+        ("history_checkpoint_turns", 2.5),
+    ],
+)
+def test_invalid_history_policy_values_fail_closed(
+    field: str, bad_value: object, app_roots: tuple[Path, Path, Path]
+) -> None:
+    with pytest.raises(SettingsError, match=field):
+        load_settings(overrides={field: bad_value}, environ={})

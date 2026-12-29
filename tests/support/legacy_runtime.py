@@ -15,9 +15,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from deskbuddy import question_bank
+from deskbuddy import legacy_history, question_bank
 from deskbuddy.legacy_worker import LegacyWorker, WorkerBusyError, WorkerClosedError
-from deskbuddy.settings import Settings
+from deskbuddy.settings import Settings, SettingsError
 from tests.support.fakes import (
     CallRecorder,
     FakeCausalLM,
@@ -350,6 +350,8 @@ def load_botcortex_runtime(
         "save_history_verbatim",
         "save_history_summary",
         "save_history_export",
+        "_history_limits",
+        "_commit_and_export_turn",
         "talk_history",
         "talk_medium_API_with_history",
         "talk_medium_with_history",
@@ -401,10 +403,26 @@ def load_botcortex_runtime(
         rec.record("pipeline", **kwargs)
         return FakeNLIClassifier(rec)
 
+    bot_tree = ast.parse(BOT_CORTEX_PATH.read_text(encoding="utf-8"), filename=str(BOT_CORTEX_PATH))
+    default_cloud_system: dict[str, str] | None = None
+    for node in bot_tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "_DEFAULT_CLOUD_SYSTEM_MESSAGE"
+        ):
+            default_cloud_system = ast.literal_eval(node.value)
+            break
+    assert isinstance(default_cloud_system, dict), "Missing _DEFAULT_CLOUD_SYSTEM_MESSAGE"
+
     globals_: dict[str, Any] = {
         "asyncio": asyncio,
         "__name__": "BotCortex",
         "logging": logging,
+        "legacy_history": legacy_history,
+        "SettingsError": SettingsError,
+        "_DEFAULT_CLOUD_SYSTEM_MESSAGE": default_cloud_system,
         "question_bank": question_bank,
         "_question_bank_warning_lock": threading.Lock(),
         "_question_bank_warning_reasons": {},

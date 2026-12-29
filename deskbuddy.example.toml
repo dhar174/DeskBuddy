@@ -38,3 +38,6 @@ robot_timeout_seconds = 5.0
 device = "auto" # auto | cpu | cuda | mps
 gpu_memory_limit = "auto" # e.g. 4096MiB; only applies to legacy Accelerate mapping
 cpu_memory_limit = "auto" # e.g. 16GiB
+max_history_messages = 20 # non-system retained history cap (at least 2)
+max_history_chars = 8000 # non-system character budget (at least 100)
+history_checkpoint_turns = 10 # committed turns between history exports
