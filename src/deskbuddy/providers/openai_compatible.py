@@ -2,8 +2,7 @@
 
 The default factory requires a modern OpenAI SDK (AsyncOpenAI), loaded only
 when a configured provider is used. Callers may inject a compatible factory for
-offline tests or alternative clients. The existing legacy cloud extra pins
-openai 0.28.1; its migration and runtime composition are separate from this seam.
+offline tests or alternative clients. Install the cloud extra for both providers.
 
 No automatic routing, retry, or fallback is performed here. Health reports
 configuration/SDK readiness only; it does not establish service reachability.

@@ -61,3 +61,48 @@ def test_provider_selection_is_explicit() -> None:
         create_conversation(Settings())
     with pytest.raises(SettingsError, match="LOCAL_MODEL_ID"):
         create_conversation(Settings(model_provider="local"))
+
+
+def test_cli_modern_chat_uses_configured_provider_and_closes(monkeypatch, capsys) -> None:
+    from test_chat_providers import _completion
+
+    from deskbuddy import cli, conversation
+
+    client = FakeClient(_completion("explicit modern reply"))
+    factory = FakeFactory(client)
+    create = conversation.create_conversation
+    monkeypatch.setattr(
+        cli,
+        "load_settings",
+        lambda **kwargs: Settings(
+            model_provider="local", local_model_id="fixture", local_model_api_key="local-key"
+        ),
+    )
+    monkeypatch.setattr(
+        conversation,
+        "create_conversation",
+        lambda settings: create(settings, client_factory=factory),
+    )
+    assert cli.main(["--chat", "hi"]) == 0
+    assert capsys.readouterr().out == "explicit modern reply\n"
+    assert client.close_count == 1
+    assert factory.calls[0]["api_key"] == "local-key"
+    assert client.calls[0]["model"] == "fixture"
+
+
+async def test_modern_empty_reply_rejected_without_commit() -> None:
+    from test_chat_providers import _completion
+
+    client = FakeClient(_completion(""))
+    core = create_conversation(
+        Settings(model_provider="local", local_model_id="fixture"),
+        client_factory=FakeFactory(client),
+    )
+    try:
+        with pytest.raises(ProviderError) as error:
+            await core.process_turn(TurnInput("hi"))
+        assert error.value.kind == "empty_response"
+        assert core.state.committed_turns == 0
+        assert not core.state.history
+    finally:
+        await core.aclose()

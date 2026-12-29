@@ -289,7 +289,7 @@ class FakeCommandModel:
 
 
 class FakeOpenAISDK:
-    """Deterministic OpenAI 0.28.1 SDK fake with strict call recording."""
+    """Deterministic legacy request adapter fake with strict call recording."""
 
     def __init__(
         self,
@@ -327,6 +327,12 @@ class FakeOpenAISDK:
         self.ChatCompletion = _ChatCompletion
         self.Completion = _Completion
         self.error = SimpleNamespace(OpenAIError=_OpenAIError)
+
+    def chat_create(self, **kwargs: Any) -> Any:
+        return self.ChatCompletion.create(**kwargs)
+
+    def completion_create(self, **kwargs: Any) -> Any:
+        return self.Completion.create(**kwargs)
 
 
 class FakeTorch:

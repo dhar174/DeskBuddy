@@ -12,6 +12,7 @@ if any(flag in sys.argv[1:] for flag in ("--headless", "--chat", "--conversation
     raise SystemExit(headless_main())
 
 from deskbuddy.settings import SettingsError, load_settings
+from deskbuddy.legacy_adapter import legacy_reply
 
 local_only = load_settings().model_provider != "openai"
 
@@ -112,26 +113,8 @@ def chose_large():
 
 async def dispatch_reply(message, button_text, local_only, cortex=None):
     cortex = cortex or BotCortex
-    if local_only:
-        print("local only")
-        if button_text == "Large":
-            return await cortex.talk_history(message)
-        elif button_text == "Small":
-            return await cortex.talk_small(message)
-        elif button_text == "Medium":
-            return await cortex.talk_medium_with_history(message)
-        else:
-            return await cortex.talk_fast(message)
-    else:
-        print("not local only")
-        if button_text == "Large":
-            return await cortex.talk_history(message)
-        elif button_text == "Small":
-            return await cortex.talk_small(message)
-        elif button_text == "Medium":
-            return await cortex.talk_medium_API_with_history(message)
-        else:
-            return await cortex.talk_fast(message)
+    print("local only" if local_only else "not local only")
+    return await legacy_reply(cortex, message, button_text, local_only)
 
 
 async def main(*, poller=None, max_turns=None):

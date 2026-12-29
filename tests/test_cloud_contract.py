@@ -47,18 +47,44 @@ def _fake_sdk(
     class FakeOpenAIError(Exception):
         pass
 
-    class FakeChatCompletion:
-        @staticmethod
-        def create(**kwargs: Any) -> Any:
-            return create(**kwargs)
+    client_calls: list[dict[str, Any]] = []
+    http_calls: list[dict[str, Any]] = []
+    closes: list[str] = []
+
+    class FakeClient:
+        def __init__(self, **kwargs: Any) -> None:
+            client_calls.append(kwargs)
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=create))
+            self.completions = SimpleNamespace(create=create)
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            closes.append("sdk")
+
+    class FakeHTTPClient:
+        def __init__(self, **kwargs: Any) -> None:
+            http_calls.append(kwargs)
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            closes.append("http")
 
     sdk = SimpleNamespace(
-        ChatCompletion=FakeChatCompletion,
+        OpenAI=FakeClient,
         error=SimpleNamespace(OpenAIError=FakeOpenAIError),
         api_key="preexisting-sdk-global",
+        client_calls=client_calls,
+        http_calls=http_calls,
+        closes=closes,
     )
 
     def import_sdk(name: str) -> SimpleNamespace:
+        if name == "httpx":
+            return SimpleNamespace(Client=FakeHTTPClient)
         assert name == "openai"
         return sdk
 
@@ -89,10 +115,21 @@ def test_cloud_request_passes_credentials_per_call_without_local_imports_or_sdk_
     assert request == {
         "model": "test-chat-model",
         "messages": [{"role": "user", "content": "hello from a test"}],
-        "api_key": "test-secret",
-        "request_timeout": 30,
     }
     assert sdk.api_key == "preexisting-sdk-global"
+    assert len(sdk.client_calls) == 1
+    client_args = dict(sdk.client_calls[0])
+    assert client_args.pop("http_client") is not None
+    assert client_args == {
+        "api_key": "test-secret",
+        "base_url": "https://api.openai.com/v1",
+        "timeout": 30,
+        "max_retries": 0,
+        "organization": "",
+        "project": "",
+    }
+    assert sdk.http_calls == [{"trust_env": False, "follow_redirects": False}]
+    assert sdk.closes == ["sdk", "http"]
     loaded_after = {
         name.split(".", maxsplit=1)[0]
         for name in sys.modules
@@ -143,7 +180,7 @@ def test_openai_sdk_errors_are_redacted(monkeypatch: pytest.MonkeyPatch) -> None
     secret = "do-not-print-this-api-secret"
 
     def fail_request(**kwargs: Any) -> None:
-        raise FakeOpenAIError(f"rejected key {kwargs['api_key']}")
+        raise FakeOpenAIError(f"rejected key {secret}")
 
     sdk = _fake_sdk(monkeypatch, fail_request)
     FakeOpenAIError = sdk.error.OpenAIError

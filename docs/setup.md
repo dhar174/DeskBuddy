@@ -14,20 +14,43 @@ conversation logic is introduced. These pins establish a resolvable optional
 dependency set; GPU inference, custom Accelerate fork equivalence and the old
 unversioned local DeepSpeed checkout are not certified by core tests.
 
-The existing OpenAI calls require SDK 0.x. `cloud` therefore deliberately uses
-0.28.1 until the cloud integration issue migrates the API. This package and SDK
-can import without loading local model weights; the legacy GUI's cloud branch
-still loads local classifiers and embeddings. No new provider is claimed.
-For a weights-free API-only diagnostic use the packaged `deskbuddy --prompt`
-path after installing the cloud extra and selecting OpenAI in settings. That
-explicit command sends one user message to the configured model using the existing
-SDK, with a 30-second request timeout. It never imports BotCortex, local classifiers
-or model runtimes. It is separate from the preserved legacy conversation flow;
-headless validation without `--prompt` remains entirely offline.
-Configuration/input errors return exit code 2. Missing cloud capabilities or
-OpenAI authentication, network, request and malformed-response failures return
-exit code 1 with a cloud diagnostic message; provider error text, malformed
-response contents and credential values are redacted.
+The `cloud` extra provides the modern instance-based OpenAI SDK for both
+local HTTP inference and OpenAI's explicit cloud endpoint. It does not install
+local weights, Torch, DeepSpeed, or hardware SDKs. Legacy cloud requests use a
+separate sync adapter on the existing worker. The legacy GUI can still load
+classifiers, embeddings, and other legacy model assets; its retired model IDs
+may fail explicitly without fallback.
+
+For a lightweight modern session, install `uv sync --locked --extra cloud` and
+set `DESKBUDDY_MODEL_PROVIDER=local`, `DESKBUDDY_LOCAL_MODEL_ID` to the
+server's model name, `DESKBUDDY_LOCAL_MODEL_ENDPOINT` to its OpenAI-compatible
+base URL (Ollama, LM Studio or llama.cpp server), and optionally set a dedicated
+`DESKBUDDY_LOCAL_MODEL_API_KEY`. A local provider never receives
+`OPENAI_API_KEY`. For cloud, explicitly set `DESKBUDDY_MODEL_PROVIDER=openai`,
+`DESKBUDDY_OPENAI_MODEL` to an available chat model, and `OPENAI_API_KEY`.
+Cloud requests may incur API charges. There is no automatic provider fallback.
+
+Run `deskbuddy --chat "Hello"` for one conversational turn or
+`deskbuddy --conversation` for independent, bounded in-process conversation
+history; enter `/quit` to exit. Add `--stream` to consume provider deltas and
+buffer them until a successful final reply. Interrupted streams do not commit
+history or publish partial speech. The selected persona and turn timeout can
+be set in `DESKBUDDY_CONVERSATION_SYSTEM_PROMPT` and
+`DESKBUDDY_CONVERSATION_TIMEOUT_SECONDS`.
+
+From a full source checkout, `python start_bot.py --robot-conversation`
+explicitly uses the existing authenticated transcript poll/ACK and reply
+speech commands. Set the same environment/configuration used for the existing
+robot transport, including `DESKBUDDY_ROBOT_AUTH_SECRET`. This preserves
+transport semantics and sends exactly one reply per completed turn, with no
+automatic resend after unknown delivery. This path requires a reachable,
+configured robot server; offline tests use fakes, not real hardware.
+
+The existing `deskbuddy --prompt` diagnostic is unchanged in scope: an
+explicit one-shot OpenAI request, no history, classifiers or robot actions.
+Configuration/input errors return exit code 2. Typed provider failures return
+exit code 1; credentials, provider body and malformed-response contents are
+redacted. Ordinary `deskbuddy --headless` remains entirely offline.
 
 Official compatibility references: [PyTorch releases](https://github.com/pytorch/pytorch/blob/main/RELEASE.md),
 [compatible Torch releases](https://pytorch.org/get-started/previous-versions/),
