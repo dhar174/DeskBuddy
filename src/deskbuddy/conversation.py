@@ -8,6 +8,7 @@ from deskbuddy.core.orchestrator import CoreLimits, DeskBuddyOrchestrator
 from deskbuddy.core.protocols import ChatModel, RobotTransport
 from deskbuddy.core.types import TransportReply, TurnInput
 from deskbuddy.providers import CloudOpenAI, LocalOpenAICompatible
+from deskbuddy.providers.cloud_budget import BudgetPolicy, CloudBudget
 from deskbuddy.providers.openai_compatible import ClientFactory
 from deskbuddy.settings import Settings, SettingsError
 
@@ -36,11 +37,16 @@ def create_conversation(
         cloud_key = settings.openai_api_key
         if cloud_key is None:
             raise SettingsError("OPENAI_API_KEY is required for cloud conversation")
+        budget = None
+        if settings.openai_budget_policy_file is not None:
+            policy = BudgetPolicy.load(settings.openai_budget_policy_file)
+            budget = CloudBudget(settings.data_dir / "openai-budget.sqlite3", policy)
         model = CloudOpenAI(
             model=settings.openai_model,
             api_key=cloud_key.get_secret_value(),
             timeout=timeout,
             max_output_tokens=settings.openai_max_output_tokens,
+            budget=budget,
             client_factory=client_factory,
         )
     else:

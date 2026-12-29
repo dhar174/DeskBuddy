@@ -27,6 +27,7 @@ from deskbuddy.core.types import (
     HealthStatus,
     ProviderError,
 )
+from deskbuddy.providers.cloud_budget import CloudBudget, Reservation, Usage
 from deskbuddy.sdk_environment import AMBIENT_HEADER_ERROR, ambient_headers_configured
 
 _OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -306,6 +307,7 @@ class _OpenAICompatible:
         self._client: _Client | None = None
         self._client_lock = asyncio.Lock()
         self._closed = False
+        self._budget: CloudBudget | None = None
 
     def _config_failure(self) -> ProviderError | None:
         if self._closed:
@@ -387,8 +389,44 @@ class _OpenAICompatible:
 
         return await _await_until(call, deadline, discard_late_stream=stream)
 
+    async def _reserve(self, request: ChatRequest) -> Reservation | None:
+        if self._budget is None:
+            return None
+        failure = self._config_failure()
+        if failure is not None:
+            raise failure
+        # No I/O can reach the provider until durable reservation commits.
+        return await asyncio.to_thread(
+            self._budget.reserve,
+            model=self.model,
+            output_token_cap=self._generation_kwargs(request, stream=False)[
+                self._token_limit_parameter
+            ],
+        )
+
+    async def _reconcile(self, reservation: Reservation | None, raw: Any) -> None:
+        if reservation is None:
+            return
+        assert self._budget is not None
+        # Do not assume configured model identity if the provider omits it.
+        model = _field(raw, "model", None)
+        tier = _field(raw, "service_tier", None)
+        if (isinstance(model, str) and model != self.model) or tier not in (None, "default"):
+            await asyncio.to_thread(self._budget.freeze)
+            raise _error(
+                "budget_usage",
+                "Response contradicts verified pricing; reservation retained, ledger frozen",
+            )
+        usage = Usage.from_response(_field(raw, "usage", None))
+        if not isinstance(model, str):
+            raise _error("budget_usage", "Provider model identity missing; reservation retained")
+        await asyncio.to_thread(self._budget.reconcile, reservation, model=model, usage=usage)
+
     async def complete(self, request: ChatRequest) -> ChatResponse:
+        reservation = await self._reserve(request)
         response = await self._create(request, False, self._deadline(request))
+        # Billing exists independently of whether a textual reply is valid.
+        await self._reconcile(reservation, response)
         choices = _choices(response)
         if len(choices) != 1:
             raise _error("invalid_response", "Chat provider must return one text choice")
@@ -407,6 +445,7 @@ class _OpenAICompatible:
 
     async def _stream(self, request: ChatRequest) -> AsyncIterator[ChatDelta]:
         deadline = self._deadline(request)
+        reservation = await self._reserve(request)
         upstream = await self._create(request, True, deadline)
         close = _stream_close(upstream)
         try:
@@ -422,6 +461,7 @@ class _OpenAICompatible:
             finished = False
             has_text = False
             model: str | None = None
+            final_usage: Any = None
             while True:
                 # StopAsyncIteration indicates a clean transport end, not
                 # necessarily a complete protocol response.
@@ -443,13 +483,33 @@ class _OpenAICompatible:
                 if failure is not None:
                     raise failure
 
+                if reservation is not None:
+                    assert self._budget is not None
+                    observed_model = _field(chunk, "model", None)
+                    tier = _field(chunk, "service_tier", None)
+                    if (
+                        isinstance(observed_model, str) and observed_model != self.model
+                    ) or tier not in (None, "default"):
+                        await asyncio.to_thread(self._budget.freeze)
+                        raise _error(
+                            "budget_usage",
+                            "Stream contradicts verified pricing; reservation retained, ledger frozen",
+                        )
                 choices = _choices(chunk)
                 if not choices:
                     # OpenAI stream_options.include_usage may produce an extra
                     # final chunk with no choices and nonnull usage.
                     if finished and _field(chunk, "usage", None) is not None:
+                        if reservation is not None:
+                            if final_usage is not None:
+                                raise _error(
+                                    "budget_usage", "Duplicate stream usage; reservation retained"
+                                )
+                            final_usage = chunk
                         continue
                     raise _error("invalid_response", "Chat provider returned an empty stream chunk")
+                if reservation is not None and _field(chunk, "usage", None) is not None:
+                    raise _error("budget_usage", "Unexpected stream usage; reservation retained")
                 if finished or len(choices) != 1:
                     raise _error(
                         "invalid_response", "Chat provider returned invalid stream ordering"
@@ -482,6 +542,11 @@ class _OpenAICompatible:
 
             if not finished:
                 raise _error("incomplete_stream", "Chat provider stream ended before completion")
+            if reservation is not None:
+                # Reconcile only after clean terminal transport and one usage tail.
+                if final_usage is not None and _field(final_usage, "model", None) != model:
+                    raise _error("budget_usage", "Stream usage model changed; reservation retained")
+                await self._reconcile(reservation, final_usage)
             if not has_text:
                 raise _error("empty_response", "Chat provider returned no text")
         finally:
@@ -556,6 +621,7 @@ class CloudOpenAI(_OpenAICompatible):
         api_key: str | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
         max_output_tokens: int = DEFAULT_CLOUD_OUTPUT_TOKENS,
+        budget: CloudBudget | None = None,
         client_factory: ClientFactory | None = None,
     ) -> None:
         if type(max_output_tokens) is not int or max_output_tokens <= 0:
@@ -568,6 +634,7 @@ class CloudOpenAI(_OpenAICompatible):
             timeout=timeout,
             client_factory=client_factory,
         )
+        self._budget = budget
 
     def _generation_kwargs(self, request: ChatRequest, *, stream: bool) -> dict[str, Any]:
         """Always bound billable completion tokens, even when a turn omits options."""
@@ -577,4 +644,10 @@ class CloudOpenAI(_OpenAICompatible):
             self._max_output_tokens,
             requested if requested is not None else self._max_output_tokens,
         )
+        if self._budget is not None:
+            # Verified tariffs apply to the standard tier, one text completion.
+            kwargs["service_tier"] = "default"
+            kwargs["n"] = 1
+            if stream:
+                kwargs["stream_options"] = {"include_usage": True}
         return kwargs

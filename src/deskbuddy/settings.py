@@ -50,6 +50,8 @@ class Settings(BaseModel):
     conversation_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     openai_model: str = "gpt-3.5-turbo"
     openai_max_output_tokens: int = Field(default=256, ge=1)
+    openai_budget_enabled: bool = False
+    openai_budget_policy_file: Path | None = None
     openai_api_key: SecretStr | None = Field(default=None, repr=False)
     medium_model_id: str = "PygmalionAI/pygmalion-350m"
     fast_model_id: str = "microsoft/DialoGPT-large"
@@ -102,7 +104,9 @@ class Settings(BaseModel):
             raise ValueError("must be an integer")
         return value
 
-    @field_validator("checkpoint_dir", "tokenizer_dir", "offload_dir", mode="before")
+    @field_validator(
+        "checkpoint_dir", "tokenizer_dir", "offload_dir", "openai_budget_policy_file", mode="before"
+    )
     @classmethod
     def blank_optional_path(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
@@ -248,6 +252,12 @@ class Settings(BaseModel):
             object.__setattr__(self, "camera_source", str(image_path.resolve()))
         if self.model_provider == "openai" and self.openai_api_key is None:
             raise ValueError("model_provider=openai requires OPENAI_API_KEY")
+        if (
+            self.model_provider == "openai"
+            and self.openai_budget_enabled
+            and self.openai_budget_policy_file is None
+        ):
+            raise ValueError("OpenAI budget guard requires DESKBUDDY_OPENAI_BUDGET_POLICY_FILE")
         return self
 
     def require_path(self, field_name: Literal["checkpoint_dir", "tokenizer_dir"]) -> Path:
