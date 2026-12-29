@@ -5,6 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
+from deskbuddy.sdk_environment import AMBIENT_HEADER_ERROR, ambient_headers_configured
 from deskbuddy.settings import Settings, SettingsError
 
 
@@ -24,6 +25,8 @@ class LegacyCloudClient:
         self._settings = settings
 
     def _request(self, *, chat: bool, **kwargs: Any) -> Any:
+        if ambient_headers_configured():
+            raise SettingsError(AMBIENT_HEADER_ERROR)
         key = self._settings.openai_api_key
         if key is None:
             raise SettingsError("OpenAI request requires OPENAI_API_KEY")
@@ -40,6 +43,8 @@ class LegacyCloudClient:
                 "Install the modern OpenAI extra: uv sync --locked --extra cloud"
             )
         httpx = import_module("httpx")
+        if ambient_headers_configured():
+            raise SettingsError(AMBIENT_HEADER_ERROR)
         try:
             with httpx.Client(trust_env=False, follow_redirects=False) as http_client:
                 with sdk.OpenAI(

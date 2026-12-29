@@ -106,3 +106,32 @@ async def test_modern_empty_reply_rejected_without_commit() -> None:
         assert not core.state.history
     finally:
         await core.aclose()
+
+
+@pytest.mark.parametrize("provider", ["local", "openai"])
+async def test_ambient_sdk_headers_are_rejected_without_loading_sdk(provider, monkeypatch) -> None:
+    from deskbuddy.providers import openai_compatible
+
+    value = "Authorization: Bearer private-credential\nX-Private: private-data"
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", value)
+    monkeypatch.setattr(
+        openai_compatible, "import_module", lambda name: pytest.fail("SDK import not permitted")
+    )
+    settings = load_settings(
+        environ={
+            "DESKBUDDY_MODEL_PROVIDER": provider,
+            "DESKBUDDY_LOCAL_MODEL_ID": "fake",
+            "OPENAI_API_KEY": "synthetic-cloud",
+        }
+    )
+    core = create_conversation(settings)
+    try:
+        assert not (await core.health()).available
+        with pytest.raises(ProviderError) as error:
+            await core.process_turn(TurnInput("hello"))
+        assert error.value.kind == "configuration"
+        assert "OPENAI_CUSTOM_HEADERS" in str(error.value)
+        assert "private" not in str(error.value)
+        assert core.state.committed_turns == 0
+    finally:
+        await core.aclose()

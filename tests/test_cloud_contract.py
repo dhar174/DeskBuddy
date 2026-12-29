@@ -369,3 +369,15 @@ def test_cli_blank_prompt_is_an_input_error(
     assert "Invalid cloud diagnostic input" in captured.err
     assert "prompt must not be blank" in captured.err
     assert "Invalid DeskBuddy configuration" not in captured.err
+
+
+def test_ambient_sdk_headers_guard_rejects_both_legacy_endpoints_before_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "Authorization: Bearer private-ambient-key")
+    monkeypatch.setattr(cloud_module, "import_module", lambda name: pytest.fail("SDK import"))
+    adapter = cloud_module.LegacyCloudClient(_openai_settings())
+    for operation in (adapter.chat_create, adapter.completion_create):
+        with pytest.raises(SettingsError, match="OPENAI_CUSTOM_HEADERS") as error:
+            operation(model="fixture")
+        assert "private-ambient-key" not in str(error.value)

@@ -27,6 +27,7 @@ from deskbuddy.core.types import (
     HealthStatus,
     ProviderError,
 )
+from deskbuddy.sdk_environment import AMBIENT_HEADER_ERROR, ambient_headers_configured
 
 _OPENAI_BASE_URL = "https://api.openai.com/v1"
 # The SDK requires a nonempty API key, even for keyless local servers.
@@ -171,6 +172,11 @@ async def _modern_factory(**kwargs: Any) -> _Client:
     """Load the modern async SDK lazily; never consult proxy or credential env."""
     sdk = import_module("openai")
     httpx = import_module("httpx")
+    # Recheck immediately before SDK construction. The earlier health/config
+    # guard reports a typed error; this guard also prevents a late ambient edit
+    # during lazy imports from being sent.
+    if ambient_headers_configured():
+        raise _error("configuration", AMBIENT_HEADER_ERROR)
     # Do not trust HTTP(S)_PROXY or automatically forward auth across redirects.
     http_client = httpx.AsyncClient(trust_env=False, follow_redirects=False)
     try:
@@ -305,8 +311,11 @@ class _OpenAICompatible:
             return _error("closed", "Chat provider is closed")
         if self._key is None:
             return _error("configuration", "Cloud chat requires an explicitly supplied API key")
-        if self._requires_modern_sdk and not _sdk_available():
-            return _error("configuration", "Chat provider requires the modern OpenAI SDK (>=1)")
+        if self._requires_modern_sdk:
+            if ambient_headers_configured():
+                return _error("configuration", AMBIENT_HEADER_ERROR)
+            if not _sdk_available():
+                return _error("configuration", "Chat provider requires the modern OpenAI SDK (>=1)")
         return None
 
     async def health(self) -> HealthStatus:

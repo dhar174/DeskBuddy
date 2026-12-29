@@ -29,6 +29,10 @@ base URL (Ollama, LM Studio or llama.cpp server), and optionally set a dedicated
 `OPENAI_API_KEY`. For cloud, explicitly set `DESKBUDDY_MODEL_PROVIDER=openai`,
 `DESKBUDDY_OPENAI_MODEL` to an available chat model, and `OPENAI_API_KEY`.
 Cloud requests may incur API charges. There is no automatic provider fallback.
+Unset a nonempty `OPENAI_CUSTOM_HEADERS` before running any modern or retained
+cloud request; the SDK can otherwise override explicit authorization or forward
+unrecognized headers. DeskBuddy rejects that configuration without sending a
+request or changing the process environment.
 
 Run `deskbuddy --chat "Hello"` for one conversational turn or
 `deskbuddy --conversation` for independent, bounded in-process conversation
