@@ -241,6 +241,13 @@ class Settings(BaseModel):
             if value.exists() and not value.is_dir():
                 raise ValueError(f"{name} must be a directory: {value}")
             object.__setattr__(self, name, value)
+        if self.openai_budget_policy_file is not None:
+            policy = self.openai_budget_policy_file.expanduser()
+            if not policy.is_absolute():
+                policy = self.data_dir / policy
+            # Keep the selected lexical filename so replacing/removing a
+            # configured symlink is observed at every dispatch revalidation.
+            object.__setattr__(self, "openai_budget_policy_file", policy.absolute())
         if self.data_dir.exists() and not self.data_dir.is_dir():
             raise ValueError("data_dir must be a directory")
         if isinstance(self.camera_source, str) and "://" not in self.camera_source:

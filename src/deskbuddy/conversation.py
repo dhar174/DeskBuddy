@@ -40,7 +40,11 @@ def create_conversation(
         budget = None
         if settings.openai_budget_policy_file is not None:
             policy = BudgetPolicy.load(settings.openai_budget_policy_file)
-            budget = CloudBudget(settings.data_dir / "openai-budget.sqlite3", policy)
+            budget = CloudBudget(
+                settings.data_dir / "openai-budget.sqlite3",
+                policy,
+                policy_path=settings.openai_budget_policy_file,
+            )
         model = CloudOpenAI(
             model=settings.openai_model,
             api_key=cloud_key.get_secret_value(),

@@ -374,18 +374,41 @@ class _OpenAICompatible:
             timeout if timeout is not None else self._timeout
         )
 
-    async def _create(self, request: ChatRequest, stream: bool, deadline: float) -> Any:
+    async def _create(
+        self,
+        request: ChatRequest,
+        stream: bool,
+        deadline: float,
+        reservation: Reservation | None = None,
+    ) -> Any:
         # Run configuration checks separately from the upstream exception
         # classifier, preserving our redacted and actionable own error kinds.
         failure = self._config_failure()
         if failure is not None:
             raise failure
         client = await _await_until(self._get_client, deadline)
+        kwargs = self._generation_kwargs(request, stream=stream)
+        if reservation is not None:
+            assert self._budget is not None
+            failure = self._config_failure()
+            if failure is not None:
+                raise failure
+            if asyncio.get_running_loop().time() >= deadline:
+                raise _error("timeout", "Chat provider timed out")
+            try:
+                async with asyncio.timeout_at(deadline):
+                    # The durable transaction is the dispatch linearization
+                    # point, after lazy client acquisition and before SDK I/O.
+                    await asyncio.to_thread(
+                        self._budget.authorize_dispatch, reservation, model=self.model
+                    )
+            except TimeoutError:
+                # An authorization thread may finish after cancellation; the
+                # row remains reserved and no SDK call is attempted here.
+                raise _error("timeout", "Chat provider timed out") from None
 
         async def call() -> Any:
-            return await client.chat.completions.create(
-                **self._generation_kwargs(request, stream=stream)
-            )
+            return await client.chat.completions.create(**kwargs)
 
         return await _await_until(call, deadline, discard_late_stream=stream)
 
@@ -424,7 +447,7 @@ class _OpenAICompatible:
 
     async def complete(self, request: ChatRequest) -> ChatResponse:
         reservation = await self._reserve(request)
-        response = await self._create(request, False, self._deadline(request))
+        response = await self._create(request, False, self._deadline(request), reservation)
         # Billing exists independently of whether a textual reply is valid.
         await self._reconcile(reservation, response)
         choices = _choices(response)
@@ -446,7 +469,7 @@ class _OpenAICompatible:
     async def _stream(self, request: ChatRequest) -> AsyncIterator[ChatDelta]:
         deadline = self._deadline(request)
         reservation = await self._reserve(request)
-        upstream = await self._create(request, True, deadline)
+        upstream = await self._create(request, True, deadline, reservation)
         close = _stream_close(upstream)
         try:
             if not hasattr(upstream, "__aiter__") or close is None:

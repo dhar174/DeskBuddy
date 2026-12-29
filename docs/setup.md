@@ -385,7 +385,8 @@ No prices or model availability are supplied by the software.
 
 Set `DESKBUDDY_OPENAI_BUDGET_ENABLED=true` and
 `DESKBUDDY_OPENAI_BUDGET_POLICY_FILE` to the path of an owner-verified JSON policy.
-The file must contain these fields (all placeholder strings below must be replaced;
+Relative policy filenames resolve against the configured data directory, not the
+process working directory. The file must contain these fields (all placeholder strings below must be replaced;
 this is deliberately **not a working price configuration**):
 
 ```json
@@ -419,7 +420,14 @@ requests explicitly ask for the final usage-only chunk; missing/malformed usage,
 an interrupted stream, cancellation, timeout, or uncertain cost retains the
 reservation, even when the user receives no reply. Unresolved reservations carry
 forward across UTC calendar months; cross-month settlements count conservatively
-in both applicable months. Usage beyond the verified bound freezes subsequent
+in the reservation, dispatch and settlement months. After the lazy SDK client
+is available, the ledger atomically authorizes each dispatch exactly once,
+revalidating policy presence, contents, expiry and ledger state at that point.
+A freeze or missing/changed policy before authorization prevents the send.
+Transactions already durably authorized (including in-flight SDK requests)
+cannot be globally recalled; retain their reservations until valid settlement.
+In-development pre-authorization ledger schema versions are rejected rather
+than silently migrated or reset. Usage beyond the verified bound freezes subsequent
 requests; no automatic reset or release of ambiguous reservations is provided.
 Operator reconciliation against project billing is required for ambiguous or
 frozen records. The ledger stores attempt identifiers, pricing and model

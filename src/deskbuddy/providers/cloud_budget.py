@@ -141,10 +141,16 @@ class CloudBudget:
     """Atomic process-shared SQLite reservation accounting; existing ledger required."""
 
     def __init__(
-        self, path: Path, policy: BudgetPolicy, *, clock: Callable[[], datetime] = _now
+        self,
+        path: Path,
+        policy: BudgetPolicy,
+        *,
+        policy_path: Path | None = None,
+        clock: Callable[[], datetime] = _now,
     ) -> None:
         self.path = path.absolute()
         self.policy = policy
+        self._policy_path = policy_path.absolute() if policy_path is not None else None
         self._clock = clock
 
     @classmethod
@@ -165,16 +171,17 @@ class CloudBudget:
             with closing(sqlite3.connect(path)) as db, db:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("CREATE TABLE meta (version INTEGER NOT NULL, overrun INTEGER NOT NULL)")
-                db.execute("INSERT INTO meta VALUES (1, 0)")
+                db.execute("INSERT INTO meta VALUES (2, 0)")
                 db.execute("""CREATE TABLE attempts (
                     id TEXT PRIMARY KEY, started_month TEXT NOT NULL,
                     settled_month TEXT, model TEXT NOT NULL, revision TEXT NOT NULL,
                     reserved INTEGER NOT NULL CHECK(reserved >= 0),
                     actual INTEGER CHECK(actual >= 0),
-                    output_cap INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER
+                    output_cap INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER,
+                    authorized_month TEXT
                 )""")
                 db.execute(
-                    "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         "opening",
                         month,
@@ -186,6 +193,7 @@ class CloudBudget:
                         0,
                         None,
                         None,
+                        month,
                     ),
                 )
         except (OSError, sqlite3.Error):
@@ -198,7 +206,7 @@ class CloudBudget:
                 db.execute("PRAGMA synchronous=FULL")
                 db.execute("BEGIN IMMEDIATE")
                 rows = db.execute("SELECT version, overrun FROM meta").fetchall()
-                if rows != [(1, 0)]:
+                if rows != [(2, 0)]:
                     raise _error("budget_storage", "Cloud budget ledger is invalid or frozen")
                 return db
             except BaseException:
@@ -207,46 +215,102 @@ class CloudBudget:
         except sqlite3.Error:
             raise _error("budget_storage", "Cloud budget ledger is unavailable") from None
 
-    def reserve(self, *, model: str, output_token_cap: int) -> Reservation:
+    def _verified_month(self, model: str) -> str:
+        # Re-read the explicit policy at the paid authorization boundary and
+        # check expiry *after* any filesystem work/ledger lock contention.
+        if self._policy_path is not None and BudgetPolicy.load(self._policy_path) != self.policy:
+            raise _error(
+                "budget_configuration", "Cloud pricing policy changed; reservation retained"
+            )
         now = self._clock()
         month = _month(now)
         if model != self.policy.model or now >= self.policy.expiry():
             raise _error(
                 "budget_configuration", "Cloud model or pricing policy is not currently verified"
             )
+        return month
+
+    @staticmethod
+    def _used(db: sqlite3.Connection, month: str) -> int:
+        # Unresolved amounts from every month still count. Cross-month
+        # settlements count in reservation, dispatch, and settlement months.
+        newest_month = db.execute(
+            "SELECT MAX(started_month), MAX(authorized_month), MAX(settled_month) FROM attempts"
+        ).fetchone()
+        if any(previous is not None and previous > month for previous in newest_month):
+            raise _error("budget_storage", "Cloud budget clock moved backwards")
+        billed = db.execute(
+            """SELECT reserved, actual FROM attempts WHERE actual IS NULL
+               OR started_month=? OR authorized_month=? OR settled_month=?""",
+            (month, month, month),
+        )
+        return sum(
+            _integer(actual if actual is not None else reserved) for reserved, actual in billed
+        )
+
+    def reserve(self, *, model: str, output_token_cap: int) -> Reservation:
+        self._verified_month(model)
         cap = _integer(output_token_cap, minimum=1)
         estimate = self.policy.cost(self.policy.input_token_upper_bound, cap)
         identity = uuid4().hex
         try:
             with closing(self._connect()) as db, db:
-                # Unresolved amounts from any month still count. A cross-month
-                # settlement counts in both months, conservatively.
-                newest_month = db.execute(
-                    "SELECT MAX(started_month), MAX(settled_month) FROM attempts"
-                ).fetchone()
-                if any(previous is not None and previous > month for previous in newest_month):
-                    raise _error("budget_storage", "Cloud budget clock moved backwards")
-                billed = db.execute(
-                    """SELECT reserved, actual FROM attempts WHERE actual IS NULL
-                       OR started_month=? OR settled_month=?""",
-                    (month, month),
-                )
-                used = sum(
-                    _integer(actual if actual is not None else reserved)
-                    for reserved, actual in billed
-                )
-                if used + estimate > self.policy.monthly_limit_micros:
+                month = self._verified_month(model)
+                if self._used(db, month) + estimate > self.policy.monthly_limit_micros:
                     raise _error(
                         "budget_exhausted",
                         "Cloud monthly budget has no remaining reservation capacity",
                     )
                 db.execute(
-                    "INSERT INTO attempts VALUES (?, ?, NULL, ?, ?, ?, NULL, ?, NULL, NULL)",
+                    "INSERT INTO attempts VALUES (?, ?, NULL, ?, ?, ?, NULL, ?, NULL, NULL, NULL)",
                     (identity, month, model, self.policy.pricing_revision, estimate, cap),
                 )
         except sqlite3.Error:
             raise _error("budget_storage", "Cloud budget reservation could not be saved") from None
         return Reservation(identity, cap)
+
+    def authorize_dispatch(self, reservation: Reservation, *, model: str) -> None:
+        """Atomically move a pending reservation to an irrevocably authorized attempt.
+
+        The SDK send can occur only after this transaction commits. A later
+        freeze/policy change blocks new authorizations, not already authorized
+        or in-flight sends; they remain reserved until valid usage settlement.
+        """
+        try:
+            with closing(self._connect()) as db, db:
+                month = self._verified_month(model)
+                expected = self.policy.cost(
+                    self.policy.input_token_upper_bound, reservation.output_token_cap
+                )
+                if self._used(db, month) > self.policy.monthly_limit_micros:
+                    raise _error("budget_exhausted", "Cloud monthly dispatch capacity exhausted")
+                # Re-check just before the write; a slow ledger scan can cross
+                # the expiry or month boundary. Freeze is serialized by the DB.
+                if self._verified_month(model) != month:
+                    raise _error(
+                        "budget_configuration", "Cloud budget month changed before dispatch"
+                    )
+                changed = db.execute(
+                    """UPDATE attempts SET authorized_month=?
+                       WHERE id=? AND model=? AND revision=? AND output_cap=? AND reserved=?
+                         AND actual IS NULL AND authorized_month IS NULL""",
+                    (
+                        month,
+                        reservation.id,
+                        model,
+                        self.policy.pricing_revision,
+                        reservation.output_token_cap,
+                        expected,
+                    ),
+                ).rowcount
+                if changed != 1:
+                    raise _error(
+                        "budget_storage", "Cloud budget reservation cannot authorize dispatch"
+                    )
+        except sqlite3.Error:
+            raise _error(
+                "budget_storage", "Cloud budget dispatch authorization could not be saved"
+            ) from None
 
     def freeze(self) -> None:
         """Freeze future paid sends following contradictory billing evidence."""
@@ -274,7 +338,7 @@ class CloudBudget:
         try:
             with closing(self._connect()) as db, db:
                 row = db.execute(
-                    "SELECT model, revision, reserved, actual, output_cap FROM attempts WHERE id=?",
+                    "SELECT model, revision, reserved, actual, output_cap, authorized_month FROM attempts WHERE id=?",
                     (reservation.id,),
                 ).fetchone()
                 if (
@@ -283,6 +347,8 @@ class CloudBudget:
                     or row[1] != self.policy.pricing_revision
                     or row[4] != reservation.output_token_cap
                     or row[3] is not None
+                    or row[5] is None
+                    or month < row[5]
                 ):
                     raise _error(
                         "budget_storage", "Cloud budget reservation cannot be reconciled safely"
