@@ -25,6 +25,13 @@ class LegacyCloudClient:
         self._settings = settings
 
     def _request(self, *, chat: bool, **kwargs: Any) -> Any:
+        if (
+            self._settings.openai_budget_enabled
+            or self._settings.openai_budget_policy_file is not None
+        ):
+            raise SettingsError(
+                "Budget guard enabled: use modern conversation instead of legacy cloud requests"
+            )
         if ambient_headers_configured():
             raise SettingsError(AMBIENT_HEADER_ERROR)
         key = self._settings.openai_api_key
@@ -96,6 +103,8 @@ def request_reply(settings: Settings, prompt: str) -> str:
     if not prompt.strip():
         raise SettingsError("API diagnostic prompt must not be blank")
     response = LegacyCloudClient(settings).chat_create(
-        model=settings.openai_model, messages=[{"role": "user", "content": prompt}]
+        model=settings.openai_model,
+        messages=[{"role": "user", "content": prompt}],
+        max_completion_tokens=settings.openai_max_output_tokens,
     )
     return _extract_content(response)

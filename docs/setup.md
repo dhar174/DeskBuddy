@@ -28,7 +28,13 @@ base URL (Ollama, LM Studio or llama.cpp server), and optionally set a dedicated
 `DESKBUDDY_LOCAL_MODEL_API_KEY`. A local provider never receives
 `OPENAI_API_KEY`. For cloud, explicitly set `DESKBUDDY_MODEL_PROVIDER=openai`,
 `DESKBUDDY_OPENAI_MODEL` to an available chat model, and `OPENAI_API_KEY`.
-Cloud requests may incur API charges. There is no automatic provider fallback.
+Cloud requests may incur API charges. The modern provider and explicit
+`--prompt` diagnostic send a completion-token cap
+(`DESKBUDDY_OPENAI_MAX_OUTPUT_TOKENS`, default 256); a modern turn may use a
+smaller cap but cannot exceed it. This is not an input-token limit, monthly
+spending limit, or a usage ledger, and the retained legacy GUI/helper cloud
+requests do not use this control. Do not enable unattended paid modes without
+separate accounting and approval. There is no automatic provider fallback.
 Unset a nonempty `OPENAI_CUSTOM_HEADERS` before running any modern or retained
 cloud request; the SDK can otherwise override explicit authorization or forward
 unrecognized headers. DeskBuddy rejects that configuration without sending a
@@ -363,3 +369,75 @@ from the upstream/custom Larynx build context are absent here. Its requirements.
 must be Larynx's own requirements, not DeskBuddy's new core export. Building it
 from this repository root is not supported. Do not replace its base with a plain
 Python image or claim it has been modernized/tested. TTS restoration belongs to #11.
+
+### Optional guarded OpenAI spending (modern conversation only)
+
+A per-request completion cap is not a monthly budget. To use the guarded modern
+OpenAI route, obtain owner-verified **standard service tier** list prices for the
+exact pinned model, in integer microdollars per million tokens
+(USD $1 = 1,000,000 microdollars), and a verified maximum input context/token bound
+for that model. Use the model's full permitted input-token bound; do not substitute
+a typical prompt length or token estimate. The guard reserves the full input bound
+plus the configured maximum completion tokens (including reasoning tokens) for
+each one-choice request before the SDK can send it. It prices all input at the
+uncached rate, rounds up, and rejects a request if the reservation cannot fit.
+No prices or model availability are supplied by the software.
+
+Set `DESKBUDDY_OPENAI_BUDGET_ENABLED=true` and
+`DESKBUDDY_OPENAI_BUDGET_POLICY_FILE` to the path of an owner-verified JSON policy.
+Relative policy filenames resolve against the configured data directory, not the
+process working directory. The file must contain these fields (all placeholder strings below must be replaced;
+this is deliberately **not a working price configuration**):
+
+```json
+{
+  "model": "exact-versioned-chat-model-id",
+  "pricing_revision": "owner-verified-tariff-revision",
+  "expires_utc": "owner-verified-expiration-in-UTC",
+  "input_micros_per_million": "positive integer",
+  "output_micros_per_million": "positive integer",
+  "input_token_upper_bound": "positive integer",
+  "monthly_limit_micros": 20000000
+}
+```
+
+The last value can be lower but cannot exceed $20. The model must match the
+configured model and the actual response model, not an ambiguous alias.
+Initialize one durable SQLite ledger at
+`settings.data_dir / "openai-budget.sqlite3"` explicitly with
+`deskbuddy.providers.cloud_budget.CloudBudget.initialize(path,
+existing_month_spend_micros=verified_current_month_spend)`, after reconciling
+already incurred project charges. This is an operator action, not automatic
+startup setup: a missing, corrupt, locked or frozen ledger refuses paid requests.
+Keep the same data directory across all guarded processes; never delete, replace,
+copy-as-new, or silently reinitialize an existing ledger. Do not use the same
+project/key for unaccounted applications, and do not unset the guard or select a
+different data directory in another paid session. The software cannot enforce
+spending by external processes or a separately configured unguarded client.
+
+Successful requests settle from validated provider token counts. Streaming
+requests explicitly ask for the final usage-only chunk; missing/malformed usage,
+an interrupted stream, cancellation, timeout, or uncertain cost retains the
+reservation, even when the user receives no reply. Unresolved reservations carry
+forward across UTC calendar months; cross-month settlements count conservatively
+in the reservation, dispatch and settlement months. After the lazy SDK client
+is available, the ledger atomically authorizes each dispatch exactly once,
+revalidating policy presence, contents, expiry and ledger state at that point.
+A freeze or missing/changed policy before authorization prevents the send.
+Transactions already durably authorized (including in-flight SDK requests)
+cannot be globally recalled; retain their reservations until valid settlement.
+In-development pre-authorization ledger schema versions are rejected rather
+than silently migrated or reset. Usage beyond the verified bound freezes subsequent
+requests; no automatic reset or release of ambiguous reservations is provided.
+Operator reconciliation against project billing is required for ambiguous or
+frozen records. The ledger stores attempt identifiers, pricing and model
+identifiers, month, reserved/settled microdollars and token counts, not input or
+reply content, audio or API secrets.
+
+While the guard is configured, the retained synchronous diagnostic
+(`--prompt`) and legacy classifier/GUI cloud calls fail closed; use only the
+modern `--chat` or `--conversation` routes. Local-compatible generation is
+unaffected. Paid live qualification is separate: verify exact project balance,
+current model and tariff first, then use only synthetic text, with a tiny explicit
+token cap and no robot/microphone transcript. The guarded path has offline tests;
+no live provider charge or availability is implied.

@@ -49,6 +49,9 @@ class Settings(BaseModel):
     conversation_system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT, max_length=8000)
     conversation_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     openai_model: str = "gpt-3.5-turbo"
+    openai_max_output_tokens: int = Field(default=256, ge=1)
+    openai_budget_enabled: bool = False
+    openai_budget_policy_file: Path | None = None
     openai_api_key: SecretStr | None = Field(default=None, repr=False)
     medium_model_id: str = "PygmalionAI/pygmalion-350m"
     fast_model_id: str = "microsoft/DialoGPT-large"
@@ -89,6 +92,7 @@ class Settings(BaseModel):
 
     @field_validator(
         "robot_port",
+        "openai_max_output_tokens",
         "max_history_messages",
         "max_history_chars",
         "history_checkpoint_turns",
@@ -100,7 +104,9 @@ class Settings(BaseModel):
             raise ValueError("must be an integer")
         return value
 
-    @field_validator("checkpoint_dir", "tokenizer_dir", "offload_dir", mode="before")
+    @field_validator(
+        "checkpoint_dir", "tokenizer_dir", "offload_dir", "openai_budget_policy_file", mode="before"
+    )
     @classmethod
     def blank_optional_path(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
@@ -235,6 +241,13 @@ class Settings(BaseModel):
             if value.exists() and not value.is_dir():
                 raise ValueError(f"{name} must be a directory: {value}")
             object.__setattr__(self, name, value)
+        if self.openai_budget_policy_file is not None:
+            policy = self.openai_budget_policy_file.expanduser()
+            if not policy.is_absolute():
+                policy = self.data_dir / policy
+            # Keep the selected lexical filename so replacing/removing a
+            # configured symlink is observed at every dispatch revalidation.
+            object.__setattr__(self, "openai_budget_policy_file", policy.absolute())
         if self.data_dir.exists() and not self.data_dir.is_dir():
             raise ValueError("data_dir must be a directory")
         if isinstance(self.camera_source, str) and "://" not in self.camera_source:
@@ -246,6 +259,12 @@ class Settings(BaseModel):
             object.__setattr__(self, "camera_source", str(image_path.resolve()))
         if self.model_provider == "openai" and self.openai_api_key is None:
             raise ValueError("model_provider=openai requires OPENAI_API_KEY")
+        if (
+            self.model_provider == "openai"
+            and self.openai_budget_enabled
+            and self.openai_budget_policy_file is None
+        ):
+            raise ValueError("OpenAI budget guard requires DESKBUDDY_OPENAI_BUDGET_POLICY_FILE")
         return self
 
     def require_path(self, field_name: Literal["checkpoint_dir", "tokenizer_dir"]) -> Path:

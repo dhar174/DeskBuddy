@@ -115,6 +115,7 @@ def test_cloud_request_passes_credentials_per_call_without_local_imports_or_sdk_
     assert request == {
         "model": "test-chat-model",
         "messages": [{"role": "user", "content": "hello from a test"}],
+        "max_completion_tokens": 256,
     }
     assert sdk.api_key == "preexisting-sdk-global"
     assert len(sdk.client_calls) == 1

@@ -11,6 +11,10 @@ import asyncio
 import json
 import os
 import sys
+import tempfile
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -21,6 +25,7 @@ from deskbuddy.cloud import LegacyCloudClient
 from deskbuddy.conversation import create_conversation
 from deskbuddy.core.types import ProviderError, TurnInput
 from deskbuddy.providers import openai_compatible
+from deskbuddy.providers.cloud_budget import BudgetPolicy, CloudBudget
 from deskbuddy.settings import SettingsError, load_settings
 
 
@@ -110,6 +115,11 @@ async def exercise(
                 assert result.response.text == "offline reply"
                 assert core.state.committed_turns == 1
                 assert len(calls) == 1
+                sent = json.loads(calls[0].content)
+                if provider == "openai":
+                    assert sent["max_completion_tokens"] == 256
+                else:
+                    assert "max_completion_tokens" not in sent and "max_tokens" not in sent
         finally:
             await core.aclose()
     finally:
@@ -159,6 +169,114 @@ def exercise_sync(*, reject_headers=False) -> None:
         cloud.import_module = original
 
 
+async def exercise_guarded(stream: bool) -> None:
+    """Actual SDK serialization and SSE decoding under exclusive socket guard."""
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        ledger = directory / "openai-budget.sqlite3"
+        CloudBudget.initialize(ledger, existing_month_spend_micros=0)
+        policy_file = directory / "policy.json"
+        policy = BudgetPolicy(
+            "fixture-model",
+            "synthetic",
+            (datetime.now(timezone.utc) + timedelta(days=1)).isoformat(),
+            10_000_000,
+            20_000_000,
+            100,
+            2000,
+        )
+        policy_file.write_text(json.dumps(asdict(policy)), encoding="utf-8")
+        configured = settings("openai").model_copy(
+            update={
+                "data_dir": directory,
+                "openai_budget_policy_file": policy_file,
+                "openai_budget_enabled": True,
+                "openai_max_output_tokens": 10,
+            }
+        )
+        calls = []
+        usage = {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+        base = {"id": "fixture", "created": 1, "model": "fixture-model"}
+
+        def respond(request):
+            calls.append(request)
+            assert str(request.url) == "https://api.openai.com/v1/chat/completions"
+            payload = json.loads(request.content)
+            assert payload["max_completion_tokens"] == 10
+            assert payload["service_tier"] == "default" and payload["n"] == 1
+            if not stream:
+                return httpx.Response(
+                    200,
+                    json={
+                        **base,
+                        "object": "chat.completion",
+                        "usage": usage,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "fixture reply"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    },
+                )
+            assert payload["stream_options"] == {"include_usage": True}
+            events = [
+                {
+                    **base,
+                    "object": "chat.completion.chunk",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": "fixture reply"},
+                            "finish_reason": None,
+                        }
+                    ],
+                    "usage": None,
+                },
+                {
+                    **base,
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    "usage": None,
+                },
+                {**base, "object": "chat.completion.chunk", "choices": [], "usage": usage},
+            ]
+            body = (
+                "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=body)
+
+        def import_module(name):
+            if name == "openai":
+                return openai
+            assert name == "httpx"
+            return SimpleNamespace(
+                AsyncClient=lambda **kwargs: httpx.AsyncClient(
+                    **kwargs, transport=httpx.MockTransport(respond)
+                )
+            )
+
+        original = openai_compatible.import_module
+        openai_compatible.import_module = import_module
+        try:
+            core = create_conversation(configured)
+            try:
+                result = await core.process_turn(TurnInput("synthetic fixture", stream=stream))
+                assert result.response.text == "fixture reply"
+                assert core.state.committed_turns == 1 and len(calls) == 1
+                import sqlite3
+
+                with sqlite3.connect(ledger) as db:
+                    assert db.execute(
+                        "SELECT reserved, actual, input_tokens, output_tokens FROM attempts WHERE id!='opening'"
+                    ).fetchone() == (1200, 90, 5, 2)
+            finally:
+                await core.aclose()
+        finally:
+            openai_compatible.import_module = original
+
+
 async def main() -> None:
     local = ("local", "http://127.0.0.1:11434/v1/chat/completions", "deskbuddy-local-no-key")
     cloud = ("openai", "https://api.openai.com/v1/chat/completions", "synthetic-cloud")
@@ -166,6 +284,8 @@ async def main() -> None:
         await exercise(*local)
         await exercise(*cloud)
         exercise_sync()
+        await exercise_guarded(False)
+        await exercise_guarded(True)
     # Test both credential override and unrelated arbitrary header leakage. The
     # test owns this synthetic environment; the production adapter never edits it.
     ambient = "Authorization: Bearer synthetic-ambient-cloud\nX-Private: synthetic-ambient-other"
@@ -183,7 +303,7 @@ async def main() -> None:
         assert os.environ["OPENAI_CUSTOM_HEADERS"] == ambient
     assert not failures, "ambient header isolation failures: " + ", ".join(failures)
     print(
-        f"PASS: 3 actual SDK mock routes + 4 ambient-header rejections, openai={openai.__version__}; no network I/O"
+        f"PASS: 3 actual SDK mock routes + 2 guarded billing routes + 4 ambient-header rejections, openai={openai.__version__}; no network I/O"
     )
 
 
