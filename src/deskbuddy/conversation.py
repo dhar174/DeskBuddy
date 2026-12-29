@@ -40,6 +40,7 @@ def create_conversation(
             model=settings.openai_model,
             api_key=cloud_key.get_secret_value(),
             timeout=timeout,
+            max_output_tokens=settings.openai_max_output_tokens,
             client_factory=client_factory,
         )
     else:

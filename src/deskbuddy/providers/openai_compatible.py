@@ -34,6 +34,7 @@ _OPENAI_BASE_URL = "https://api.openai.com/v1"
 # This public placeholder is never populated from a cloud credential or environment variable.
 _LOCAL_PLACEHOLDER_KEY = "deskbuddy-local-no-key"
 _DEFAULT_TIMEOUT = 30.0
+DEFAULT_CLOUD_OUTPUT_TOKENS = 256
 _CLEANUP_TIMEOUT = 5.0
 _MISSING = object()
 _SUCCESSFUL_FINISH_REASONS = frozenset({"stop", "length"})
@@ -554,8 +555,12 @@ class CloudOpenAI(_OpenAICompatible):
         model: str,
         api_key: str | None = None,
         timeout: float = _DEFAULT_TIMEOUT,
+        max_output_tokens: int = DEFAULT_CLOUD_OUTPUT_TOKENS,
         client_factory: ClientFactory | None = None,
     ) -> None:
+        if type(max_output_tokens) is not int or max_output_tokens <= 0:
+            raise _error("configuration", "Cloud output token cap must be a positive integer")
+        self._max_output_tokens = max_output_tokens
         super().__init__(
             base_url=_OPENAI_BASE_URL,
             model=model,
@@ -563,3 +568,13 @@ class CloudOpenAI(_OpenAICompatible):
             timeout=timeout,
             client_factory=client_factory,
         )
+
+    def _generation_kwargs(self, request: ChatRequest, *, stream: bool) -> dict[str, Any]:
+        """Always bound billable completion tokens, even when a turn omits options."""
+        kwargs = super()._generation_kwargs(request, stream=stream)
+        requested = request.options.max_output_tokens
+        kwargs[self._token_limit_parameter] = min(
+            self._max_output_tokens,
+            requested if requested is not None else self._max_output_tokens,
+        )
+        return kwargs

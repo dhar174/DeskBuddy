@@ -96,6 +96,8 @@ def request_reply(settings: Settings, prompt: str) -> str:
     if not prompt.strip():
         raise SettingsError("API diagnostic prompt must not be blank")
     response = LegacyCloudClient(settings).chat_create(
-        model=settings.openai_model, messages=[{"role": "user", "content": prompt}]
+        model=settings.openai_model,
+        messages=[{"role": "user", "content": prompt}],
+        max_completion_tokens=settings.openai_max_output_tokens,
     )
     return _extract_content(response)

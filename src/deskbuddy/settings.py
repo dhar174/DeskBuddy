@@ -49,6 +49,7 @@ class Settings(BaseModel):
     conversation_system_prompt: str = Field(default=DEFAULT_SYSTEM_PROMPT, max_length=8000)
     conversation_timeout_seconds: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     openai_model: str = "gpt-3.5-turbo"
+    openai_max_output_tokens: int = Field(default=256, ge=1)
     openai_api_key: SecretStr | None = Field(default=None, repr=False)
     medium_model_id: str = "PygmalionAI/pygmalion-350m"
     fast_model_id: str = "microsoft/DialoGPT-large"
@@ -89,6 +90,7 @@ class Settings(BaseModel):
 
     @field_validator(
         "robot_port",
+        "openai_max_output_tokens",
         "max_history_messages",
         "max_history_chars",
         "history_checkpoint_turns",

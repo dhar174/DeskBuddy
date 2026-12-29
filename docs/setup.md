@@ -28,7 +28,13 @@ base URL (Ollama, LM Studio or llama.cpp server), and optionally set a dedicated
 `DESKBUDDY_LOCAL_MODEL_API_KEY`. A local provider never receives
 `OPENAI_API_KEY`. For cloud, explicitly set `DESKBUDDY_MODEL_PROVIDER=openai`,
 `DESKBUDDY_OPENAI_MODEL` to an available chat model, and `OPENAI_API_KEY`.
-Cloud requests may incur API charges. There is no automatic provider fallback.
+Cloud requests may incur API charges. The modern provider and explicit
+`--prompt` diagnostic send a completion-token cap
+(`DESKBUDDY_OPENAI_MAX_OUTPUT_TOKENS`, default 256); a modern turn may use a
+smaller cap but cannot exceed it. This is not an input-token limit, monthly
+spending limit, or a usage ledger, and the retained legacy GUI/helper cloud
+requests do not use this control. Do not enable unattended paid modes without
+separate accounting and approval. There is no automatic provider fallback.
 Unset a nonempty `OPENAI_CUSTOM_HEADERS` before running any modern or retained
 cloud request; the SDK can otherwise override explicit authorization or forward
 unrecognized headers. DeskBuddy rejects that configuration without sending a

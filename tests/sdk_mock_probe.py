@@ -110,6 +110,11 @@ async def exercise(
                 assert result.response.text == "offline reply"
                 assert core.state.committed_turns == 1
                 assert len(calls) == 1
+                sent = json.loads(calls[0].content)
+                if provider == "openai":
+                    assert sent["max_completion_tokens"] == 256
+                else:
+                    assert "max_completion_tokens" not in sent and "max_tokens" not in sent
         finally:
             await core.aclose()
     finally:
