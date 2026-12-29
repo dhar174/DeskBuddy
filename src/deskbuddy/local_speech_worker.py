@@ -162,6 +162,9 @@ def validate_bundle(
     spans: list[PhonemeSpan] = []
     position = 0
     for index, row in enumerate(sentences):
+        # Sentence text is descriptive output of the trusted phonemizer. The
+        # request digest binds the bundle to the input, but no normalization or
+        # lexical equivalence contract proves sentence text equals that input.
         sentence = fields(row, {"index", "text", "frames", "start_sample", "end_sample", "tokens"})
         end = integer(sentence["end_sample"], 1, count)
         frames = integer(sentence["frames"], 1, MAX_SAMPLES // HOP)

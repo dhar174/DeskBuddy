@@ -376,3 +376,104 @@ async def test_shared_bundle_root_blocks_parallel_and_quarantined_instances(tmp_
         await second.synthesize(SpeechRequest("c" * 32, "Later"))
     assert error.value.kind == "quarantined"
     assert other.calls == 0
+
+
+@pytest.mark.parametrize("phase", ["stop", "rest"])
+@pytest.mark.parametrize("failure", ["error", "timeout", "cancel", "suppressed_timeout"])
+async def test_rehearsal_failed_cleanup_quarantines(tmp_path, monkeypatch, phase, failure):
+    import deskbuddy.aligned_speech as aligned
+
+    monkeypatch.setattr(aligned, "_CLEANUP_TIMEOUT", 0.01, raising=False)
+    speech, worker = provider(tmp_path)
+    calls = []
+
+    async def cleanup(label):
+        calls.append(label)
+        if label != phase:
+            return
+        if failure == "error":
+            raise RuntimeError("private failure")
+        if failure == "cancel":
+            raise asyncio.CancelledError()
+        if failure == "suppressed_timeout":
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return
+        await asyncio.Future()
+
+    clock, sink = Playback(), Sink()
+
+    async def stop():
+        await cleanup("stop")
+
+    async def rest():
+        await cleanup("rest")
+
+    clock.stop, sink.rest = stop, rest
+    rehearsal = AlignedSpeechRehearsal(speech, clock, sink, MAPPING)
+    if failure == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await rehearsal.speak("Hello")
+    else:
+        with pytest.raises(SpeechError) as error:
+            await rehearsal.speak("Hello")
+        assert error.value.kind == "cleanup_failure"
+        assert "private failure" not in str(error.value)
+    assert calls == ["stop", "rest"]
+    with pytest.raises(SpeechError) as error:
+        await rehearsal.speak("Again")
+    assert error.value.kind == "quarantined"
+    assert worker.calls == 1
+
+
+async def test_rehearsal_original_cancel_survives_cleanup_failure(tmp_path):
+    speech, worker = provider(tmp_path)
+    clock, sink = Playback(), Sink()
+    clock.block = asyncio.Event()
+
+    async def stop():
+        clock.calls.append("stop")
+        raise RuntimeError("private failure")
+
+    clock.stop = stop
+    rehearsal = AlignedSpeechRehearsal(speech, clock, sink, MAPPING)
+    task = asyncio.create_task(rehearsal.speak("Hello"))
+    await asyncio.sleep(0)
+    assert clock.calls == ["start"]
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert clock.calls == ["start", "stop"]
+    assert sink.events == ["rest"]
+    with pytest.raises(SpeechError) as error:
+        await rehearsal.speak("Again")
+    assert error.value.kind == "quarantined"
+    assert worker.calls == 1
+
+
+async def test_external_cleanup_cancel_suppressed_still_propagates(tmp_path):
+    speech, worker = provider(tmp_path)
+    clock, sink = Playback(), Sink()
+    entered = asyncio.Event()
+
+    async def stop():
+        clock.calls.append("stop")
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            return
+
+    clock.stop = stop
+    rehearsal = AlignedSpeechRehearsal(speech, clock, sink, MAPPING)
+    task = asyncio.create_task(rehearsal.speak("Hello"))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert sink.events[-1] == "rest"
+    with pytest.raises(SpeechError) as error:
+        await rehearsal.speak("Again")
+    assert error.value.kind == "quarantined"
+    assert worker.calls == 1

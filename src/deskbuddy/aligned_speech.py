@@ -7,6 +7,7 @@ import hashlib
 import re
 import struct
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -14,6 +15,7 @@ RATE = 22050
 HOP = 256
 MAX_SAMPLES = RATE * 20
 MAX_WAV_BYTES = 44 + MAX_SAMPLES * 2
+_CLEANUP_TIMEOUT = 2.0
 
 
 class SpeechError(RuntimeError):
@@ -240,12 +242,45 @@ class AlignedSpeechRehearsal:
         self._sink = sink
         self._mapping = mapping
         self._active = False
+        self._quarantined = False
+
+    async def _bounded_cleanup(self, action: Callable[[], Awaitable[None]]) -> None:
+        task = asyncio.current_task()
+        prior_cancels = task.cancelling() if task is not None else 0
+        async with asyncio.timeout(_CLEANUP_TIMEOUT) as deadline:
+            await action()
+        # Cooperative adapters can catch the timeout/cancellation and return.
+        # Neither situation is proof that playback stopped or the sink rested.
+        if task is not None and task.cancelling() > prior_cancels:
+            raise asyncio.CancelledError()
+        if deadline.expired():
+            raise TimeoutError()
+
+    async def _cleanup(self) -> None:
+        failures: list[BaseException] = []
+        # Always attempt rest once even when stop fails or is cancelled.
+        for action in (self._playback.stop, self._sink.rest):
+            try:
+                await self._bounded_cleanup(action)
+            except BaseException as error:
+                self._quarantined = True
+                failures.append(error)
+        # Cancellation must remain cancellation, even when the other operation
+        # also failed. Do not leak dependency exception messages or retry.
+        for failure in failures:
+            if not isinstance(failure, Exception):
+                raise failure
+        if failures:
+            raise SpeechError("cleanup_failure", "Speech rehearsal cleanup is uncertain") from None
 
     async def speak(self, text: str) -> None:
+        if self._quarantined:
+            raise SpeechError("quarantined", "Speech rehearsal cleanup is uncertain")
         if self._active:
             raise SpeechError("busy", "Speech rehearsal already active")
         self._active = True
         started = False
+        operation_error: BaseException | None = None
         try:
             request = SpeechRequest(uuid.uuid4().hex, text)
             speech = await self._provider.synthesize(request)
@@ -276,14 +311,22 @@ class AlignedSpeechRehearsal:
                     await self._sink.accept(frame, sample)
             final = await self._playback.wait_until(speech.samples)
             require(type(final) is int and final == speech.samples, "Playback did not finish")
+        except BaseException as error:
+            operation_error = error
+            raise
         finally:
             try:
                 if started:
                     try:
-                        async with asyncio.timeout(2):
-                            await self._playback.stop()
-                    finally:
-                        async with asyncio.timeout(2):
-                            await self._sink.rest()
+                        await self._cleanup()
+                    except BaseException as cleanup_error:
+                        # Never replace the original cancellation or error with
+                        # a cleanup error. A new cancellation during cleanup
+                        # still propagates when the original error was ordinary.
+                        if operation_error is None or (
+                            isinstance(operation_error, Exception)
+                            and not isinstance(cleanup_error, Exception)
+                        ):
+                            raise
             finally:
                 self._active = False

@@ -461,7 +461,11 @@ file paths, downloaded weights, serialized Python objects, network fallback,
 or environment-based worker discovery are supported.
 
 The local adapter validates the request and hash-bound audio and native token
-coverage before handing any result to the caller. Duplicate request IDs are
+coverage before handing any result to the caller. Sentence text is bounded
+worker metadata, not independent proof of linguistic coverage or semantic
+equivalence to the supplied text. The trusted local phonemizer/model is
+responsible for normalization and pronunciation; the request digest binds
+identity, not a transcript verification claim. Duplicate request IDs are
 rejected; only one request may be active per provider instance and bundle root within the process. The current
 implementation is a bounded one-shot process per synthesis, not a warm worker.
 A cancellation, timeout, malformed result or uncertain worker outcome
@@ -475,7 +479,12 @@ are distinguished. Without a fallback, an unmapped lexical phoneme fails
 before rehearsal begins. No values are claimed as calibrated actuator targets.
 The rehearsal sink receives typed planned frames only while its playback clock
 shows the corresponding interval active; expired intervals are skipped, not
-replayed. Cancellation attempts bounded playback stop and sink rest.
+replayed. Cancellation attempts playback stop and sink rest once each under
+cooperative deadlines. Any error, timeout, cancellation or unconfirmed cleanup
+quarantines that rehearsal instance before any further output. Rest is still
+attempted after a stop failure, and original cancellation is preserved. A
+noncooperative dependency cannot be treated as confirmed stopped; this remains
+a fake-only rehearsal seam pending device-level supervision.
 Actual device playback clock validation, physical motor calibration, sustained
 warm synthesis, and opt-in real conversation remain independent gates.
 
