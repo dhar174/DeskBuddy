@@ -22,10 +22,10 @@ small status report; it starts no network connections or models. `python -m desk
 works in the installed environment too. To validate through the historical entry
 point: `uv run --no-sync python start_bot.py --headless`.
 
-The `src/deskbuddy` package is the incremental configuration/bootstrap boundary.
-The legacy GUI and inference modules remain at the repository root for later
-architecture work (#7). A core install proves configuration and importability,
-not conversational inference or an interactive assistant. For a reproducible,
+The `src/deskbuddy` package includes configuration, offline bootstrap, and the
+typed modern conversation core (#7/#8). The legacy GUI and its original inference
+modules remain at the repository root. The default core install starts no
+inference; modern chat explicitly requires a provider and the optional SDK. For a reproducible,
 CPU-only demonstration of configuration validation and the authenticated robot
 transport with mocked hardware, see the [offline demonstration](docs/testing.md#five-minute-offline-demonstration).
 The full 2023 robot demonstration still requires the optional subsystems described below.
@@ -49,7 +49,10 @@ Neither source loading nor the headless command creates files or directories.
 
 Every field uses `DESKBUDDY_<FIELD_NAME>` except the supported OpenAI credential,
 which uses **`OPENAI_API_KEY`**. The old generic `API_KEY` is ignored. OpenAI mode
-requires a nonblank key; disabled/local mode requires none. Defaults use loopback
+requires a nonblank key; disabled/local mode does not require the OpenAI cloud key.
+For modern local chat, configure the local server's model ID and endpoint; use
+`DESKBUDDY_LOCAL_MODEL_API_KEY` only when that server requires a separate key.
+The cloud key is never forwarded by the local HTTP adapter. Defaults use loopback
 robot addresses, port 8888, no camera and automatic device/memory selection.
 The examples document all fields, including the robot authentication/timeouts
 contract for #4. Invalid values fail before startup with an actionable message.
@@ -76,8 +79,8 @@ uv run --no-sync mypy
 
 | Extra/group | Purpose and prerequisites |
 | --- | --- |
-| core (default) | Settings and offline bootstrap only; no GPU or vendor libraries |
-| `cloud` | OpenAI 0.28.1 SDK compatibility with existing API calls; no local weights |
+| core (default) | Settings, offline bootstrap and typed conversation core; no GPU or vendor libraries |
+| `cloud` | Modern instance-based OpenAI SDK for selected local HTTP/cloud providers; no local weights |
 | `local` | Torch/Transformers/Accelerate and tokenizers; large wheels, opt-in downloads |
 | `speech` | Whisper/PyAudio/keyboard/audio support; FFmpeg and PortAudio may need OS installation |
 | `vision` | Headless OpenCV and Pillow; no automatic model or camera access |
@@ -87,10 +90,34 @@ uv run --no-sync mypy
 
 See the [testing guide](docs/testing.md) for the CPU-only CI checks and opt-in integration tests.
 
-`local_model_endpoint` establishes configuration for a future endpoint adapter;
-this baseline does not introduce an inference server client. Selecting `local`
-in bootstrap validates configuration and does not start inference. Legacy GUI cloud
-mode still uses local classifiers/embeddings and is not a cloud-only runtime.
+### Modern conversation
+
+Choose `DESKBUDDY_MODEL_PROVIDER=local` with `DESKBUDDY_LOCAL_MODEL_ID`
+and `DESKBUDDY_LOCAL_MODEL_ENDPOINT` pointing to an already-running
+OpenAI-compatible server (e.g. Ollama, LM Studio or llama.cpp). Alternatively,
+select `openai`, set `DESKBUDDY_OPENAI_MODEL` to an available chat model and
+provide `OPENAI_API_KEY`. Both routes use the `cloud` extra; there is no
+automatic fallback or model download.
+
+After configuring the selected provider:
+
+```console
+uv run --no-sync deskbuddy --chat "Hello"
+uv run --no-sync deskbuddy --conversation
+uv run --no-sync deskbuddy --chat "Hello" --stream
+```
+
+The interactive session retains bounded history in process; enter `/quit` to
+exit. Streaming buffers text until a successful complete response, rather than
+committing a partial answer. Cloud requests may incur charges.
+From a source checkout, `uv run --no-sync python start_bot.py --robot-conversation`
+uses the already-configured authenticated transcript poll/ACK and reply
+speech commands. Set the same config selectors and shared robot secret as the
+existing transport; no additional wire commands are enabled. The modern paths
+have offline fake-provider and actual-SDK/mock-HTTP coverage, not live cloud,
+model-server or physical robot qualification. See [setup](docs/setup.md) for details.
+Legacy GUI cloud mode still loads local classifiers/embeddings and is not a
+cloud-only runtime.
 
 For an API-only diagnostic without local weights, install `--extra cloud`, set
 `DESKBUDDY_MODEL_PROVIDER=openai`, `OPENAI_API_KEY`, and `DESKBUDDY_OPENAI_MODEL`
