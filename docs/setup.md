@@ -493,3 +493,26 @@ composition tests, and the typed orchestrator tests. No hardware or paid call
 is needed. Local evidence for a private retained voice/model and historical
 mapping is not packaged, uploaded, or assumed available in another checkout.
 
+
+
+## Playback-only monitor wake envelope
+
+The explicit MonitorWakeEnvelope adds the owner-qualified monitor cue without
+changing the source AlignedSpeech, PCM, native phoneme spans, rate, or weights.
+Its PCM16 mono buffer uses a low-amplitude 440 Hz tone (0.5 s, raised-cosine
+50 ms ramps), 0.3 s silence, original speech body byte-for-byte, and 1 s silent
+tail. All extents are integer samples at 22,050 Hz. Playback sample 17,640 maps
+to native sample zero; the exclusive speech end starts the tail. The
+EnvelopeVisemePlan only permits an active lexical pose inside the exact speech
+body. Nonlexical and zero-width spans, pre-roll, and tail cannot produce a pose.
+A future calibrated controller must ensure rest before pre-roll and at speech
+end and supervise its actual rendered sample clock; this pure plan does not
+claim actual motor actuation, audio-device timing, or transport capability.
+
+LarynxSynthesisProfile separately expresses a canonical digest of the worker
+profile (integer milliscales). The historical default is noise 667, length
+1000, denoiser 2. A separately pinned worker can explicitly adopt a selected
+profile such as length 1350 and return its digest as part of expected
+provenance. Neither the profile object nor the playback envelope silently
+changes the native worker, model or alignment.
+
