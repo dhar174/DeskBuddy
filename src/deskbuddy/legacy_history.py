@@ -7,6 +7,7 @@ stay identical across local and cloud modes without importing heavy runtimes.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -20,7 +21,8 @@ _VALID_ROLES: frozenset[str] = frozenset({"system", "user", "assistant"})
 _USER_PREFIXES = ("Human:", "User:", "You:")
 _ASSISTANT_PREFIXES = ("Cooper:",)
 _SPEAKER_NAMES_LOWER = frozenset({"you", "human", "user", "cooper"})
-_CLOUD_SPEAKER_MARKERS = ("Cooper:", "Human:", "User:", "You:")
+_CLOUD_SPEAKER_MARKERS = ("Response:", "Cooper:", "Human:", "User:", "You:")
+_CLOUD_TRANSCRIPT_ECHO = re.compile(r"^(?:Human|User|You):.*?(?<!\S)Cooper:\s*", re.DOTALL)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,13 +79,19 @@ def normalize_openai_messages(
     *,
     system_prompt: str | None = None,
 ) -> tuple[HistoryEntry, ...]:
-    """Normalize OpenAI-style dict messages and pin at most one leading system entry."""
+    """Normalize committed OpenAI-style history to complete user/assistant turns.
+
+    Pin the first system prompt (or an explicit override). An unmatched user or
+    assistant message is not a completed historical turn: discard it instead of
+    letting it contaminate role ordering when the next prompt is appended.
+    """
     pinned_system: HistoryEntry | None = None
     cleaned_system = normalize_text(system_prompt)
     if cleaned_system is not None:
         pinned_system = HistoryEntry("system", cleaned_system)
 
     conversation: list[HistoryEntry] = []
+    pending_user: HistoryEntry | None = None
     for raw in messages:
         if not isinstance(raw, Mapping):
             continue
@@ -97,8 +105,13 @@ def normalize_openai_messages(
             if pinned_system is None:
                 pinned_system = HistoryEntry("system", content)
             continue
-        typed_role: Literal["user", "assistant"] = "user" if role == "user" else "assistant"
-        conversation.append(HistoryEntry(typed_role, content))
+        if role == "user":
+            # The most recent user message is the only adjacent candidate for
+            # the next assistant reply; earlier unmatched prompts are dropped.
+            pending_user = HistoryEntry("user", content)
+        elif pending_user is not None:
+            conversation.extend((pending_user, HistoryEntry("assistant", content)))
+            pending_user = None
 
     if pinned_system is not None:
         return (pinned_system, *conversation)
@@ -259,12 +272,19 @@ def clean_cloud_reply(value: object) -> str:
     text = normalize_text(value)
     if text is None:
         return ""
-    if "Response:" in text:
-        text = text.replace("Response:", "").strip()
-    for marker in _CLOUD_SPEAKER_MARKERS:
-        if marker in text:
-            _, after = text.split(marker, 1)
-            candidate = after.strip()
-            if candidate:
-                text = candidate
-    return text.strip()
+    # Strip a recognized outer response wrapper, then at most one speaker
+    # envelope. Once the assistant delimiter has been consumed, leading
+    # labels inside the actual reply are content rather than more delimiters.
+    response_wrapper = text.startswith("Response:")
+    if response_wrapper:
+        text = text[len("Response:") :].strip()
+    echo = _CLOUD_TRANSCRIPT_ECHO.match(text)
+    if echo is not None:
+        text = text[echo.end() :].strip()
+    elif text.startswith("Cooper:"):
+        text = text[len("Cooper:") :].strip()
+    elif not response_wrapper:
+        marker = next((prefix for prefix in _USER_PREFIXES if text.startswith(prefix)), None)
+        if marker is not None:
+            text = text[len(marker) :].strip()
+    return "" if text in _CLOUD_SPEAKER_MARKERS else text

@@ -105,16 +105,31 @@ prompt/persona wrappers, keeping local and cloud history isolated. History is
 bounded by `DESKBUDDY_MAX_HISTORY_MESSAGES` (default `20`, non-system) and
 `DESKBUDDY_MAX_HISTORY_CHARS` (default `8000`, non-system), dropping the oldest
 complete turn pairs while preserving the cloud `system` prompt (and keeping the
-newest pair intact if it alone exceeds the character budget).
+newest pair intact if it alone exceeds the character budget). The cloud route
+also bounds its historical messages before the first provider call; the system
+prompt and new user request are not part of that historical-message budget.
+Unmatched cloud history messages are omitted rather than treated as completed
+turns.
 `DESKBUDDY_HISTORY_CHECKPOINT_TURNS` (default `10`) controls the awaited export
-cadence across all three stateful routes: local checkpoints append a non-blank
-summary to `history_summary.txt` before atomically replacing
-`history_verbatim.txt`, while cloud checkpoints write `history_verbatim.txt` only
-(no extra OpenAI summarization call). Empty, malformed, or failed non-cancel
-generation returns `""` without committing history or dispatching speech.
-`asyncio.CancelledError` rolls back turn state (leaving `count_index` consumed
-at `0`), whereas non-cancel export/summary errors log a warning, keep existing
-on-disk files intact, keep the valid in-memory turn, and return the reply.
+cadence across all three stateful routes: local-only checkpoints append an
+available non-blank summary to `history_summary.txt` before atomically replacing
+`history_verbatim.txt`. Local clarification and QA turns bypass routine context
+preparation but summarize the prospective committed history when a checkpoint
+is due. If summarization fails or returns blank, the verbatim export proceeds
+without a summary append. Cloud checkpoints write `history_verbatim.txt` only
+(no extra OpenAI summarization call). Empty, malformed, speaker-marker-only,
+or failed non-cancel generation returns `""` without committing history or
+dispatching speech; literal speaker labels within response prose are preserved.
+`asyncio.CancelledError` rolls back in-memory turn state. A checkpoint counter
+already consumed at export authorization remains `0`; an authorized file write
+may finish after cancellation, including a summary ahead of verbatim, as in
+[the #37 cancellation contract](issue-37-responsiveness.md#ownership-and-cancellation).
+A normal error publishing the second file restores the previous summary bytes
+(or absence) under the export lock; a secondary filesystem error preventing
+rollback is logged and any staged `.rollback` copy is retained for recovery.
+The two-file operation is not a crash-atomic transaction. Non-cancel export
+errors log a warning while keeping the valid in-memory turn and returning the
+reply.
 Large mode
 requires `DESKBUDDY_CHECKPOINT_DIR` and `DESKBUDDY_TOKENIZER_DIR`; neither defaults
 to a checkout directory. Medium mode's saved Accelerate state also requires an

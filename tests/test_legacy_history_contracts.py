@@ -64,6 +64,8 @@ def test_history_nonlocal_seed_in_botcortex_strictly_alternates_after_system() -
     assert seed[0]["role"] == "system"
     conversation = seed[1:]
     assert conversation[0]["role"] == "user"
+    assert conversation[-1]["role"] == "assistant"
+    assert len(conversation) % 2 == 0
     for prev, curr in zip(conversation, conversation[1:]):
         assert prev["role"] != curr["role"], f"consecutive {curr['role']} entries in seed"
         assert isinstance(curr["content"], str) and curr["content"].strip()
@@ -185,7 +187,16 @@ def test_clean_cloud_reply_strips_legacy_markers_safely() -> None:
     assert legacy_history.clean_cloud_reply("Response: Hello there!") == "Hello there!"
     assert legacy_history.clean_cloud_reply("Cooper: Hi buddy!") == "Hi buddy!"
     assert legacy_history.clean_cloud_reply("User: hi Cooper: real reply") == "real reply"
-    assert legacy_history.clean_cloud_reply("Cooper:   ") == "Cooper:"
+    assert legacy_history.clean_cloud_reply("Cooper:   ") == ""
+    assert legacy_history.clean_cloud_reply("Response: Cooper:") == ""
+    literal = "Keep this literal User: token and Response: value"
+    assert legacy_history.clean_cloud_reply(literal) == literal
+    assert legacy_history.clean_cloud_reply("Cooper: " + literal) == literal
+    assert (
+        legacy_history.clean_cloud_reply("Cooper: User: is a field name") == "User: is a field name"
+    )
+    assert legacy_history.clean_cloud_reply("Response: Cooper: Hello there!") == "Hello there!"
+    assert legacy_history.clean_cloud_reply("Cooper: Response:") == ""
     assert legacy_history.clean_cloud_reply("   ") == ""
     assert legacy_history.clean_cloud_reply(None) == ""
 
@@ -292,9 +303,99 @@ def test_cloud_route_handles_empty_history_rewording_and_clarification_without_w
         ]
         assert all("Ask a followup" not in m["content"] for m in non_sys)
         assert all("Please reword" not in m["content"] for m in non_sys)
+        # The reword few-shot prompt must itself alternate roles after its
+        # instruction-bearing system message.
+        reword_messages = recorder.for_target("openai.ChatCompletion.create")[-1].kwargs["messages"]
+        assert reword_messages[0]["role"] == "system"
+        assert [m["role"] for m in reword_messages[1:-1]] == ["user", "assistant"] * 3
+        assert reword_messages[-1]["role"] == "user"
     finally:
         ns["shutdown_workers"]()
     assert_no_new_heavy_imports(loaded_before)
+
+
+@pytest.mark.parametrize("message_cap", [2, 20])
+def test_first_cloud_request_with_actual_seed_contains_bounded_complete_pairs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, message_cap: int
+) -> None:
+    loaded_before = install_heavy_import_guard(monkeypatch)
+    settings = _make_settings(tmp_path, max_history_messages=message_cap)
+    recorder = CallRecorder()
+    openai_sdk = FakeOpenAISDK(
+        recorder, chat_reply="Cooper: Actual reply", completion_reply="False"
+    )
+    ns, _ = load_botcortex_runtime(
+        settings=settings,
+        recorder=recorder,
+        local_only_mode=False,
+        nli_classifier=FakeNLIClassifier(recorder, routes=nli_routes()),
+        openai_sdk=openai_sdk,
+        is_question=False,
+    )
+    ns["history_nonlocal"] = _extract_history_nonlocal_seed()
+    try:
+        assert asyncio.run(ns["talk_medium_API_with_history"]("Fresh prompt")) == "Actual reply"
+        calls = recorder.for_target("openai.ChatCompletion.create")
+        messages = calls[-1].kwargs["messages"]
+        assert messages[0]["role"] == "system"
+        previous_messages = messages[1:-1]
+        assert len(previous_messages) <= message_cap
+        assert len(previous_messages) % 2 == 0
+        assert [m["role"] for m in previous_messages] == ["user", "assistant"] * (
+            len(previous_messages) // 2
+        )
+        assert messages[-1]["role"] == "user"
+        assert "Fresh prompt" in messages[-1]["content"]
+        history = ns["history_nonlocal"][1:]
+        assert len(history) <= message_cap
+        assert [m["role"] for m in history] == ["user", "assistant"] * (len(history) // 2)
+        assert history[-2]["content"] == "Fresh prompt"
+    finally:
+        ns["shutdown_workers"]()
+    assert_no_new_heavy_imports(loaded_before)
+
+
+def test_first_cloud_followup_request_uses_bounded_committed_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _make_settings(tmp_path, max_history_messages=2)
+    recorder = CallRecorder()
+    ns, _ = load_botcortex_runtime(
+        settings=settings,
+        recorder=recorder,
+        local_only_mode=False,
+        openai_sdk=FakeOpenAISDK(recorder, chat_reply="Which arcade game?"),
+    )
+    seed = _extract_history_nonlocal_seed()
+    ns["history_nonlocal"] = [dict(message) for message in seed]
+    try:
+        assert (
+            asyncio.run(ns["get_follow_up_question"]("An arcade game", seed))
+            == "Which arcade game?"
+        )
+        messages = recorder.for_target("openai.ChatCompletion.create")[-1].kwargs["messages"]
+        assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
+        assert messages[1:3] == seed[-2:]
+        assert ns["history_nonlocal"] == seed  # default follow-up remains noncommitting
+    finally:
+        ns["shutdown_workers"]()
+
+
+def test_history_normalization_omits_unmatched_cloud_entries() -> None:
+    history = legacy_history.normalize_openai_messages(
+        [
+            {"role": "assistant", "content": "orphan response"},
+            {"role": "user", "content": "old orphan prompt"},
+            {"role": "user", "content": "paired prompt"},
+            {"role": "assistant", "content": "paired response"},
+            {"role": "assistant", "content": "another orphan"},
+            {"role": "user", "content": "dangling prompt"},
+        ]
+    )
+    assert [(entry.role, entry.content) for entry in history] == [
+        ("user", "paired prompt"),
+        ("assistant", "paired response"),
+    ]
 
 
 def test_talk_history_cloud_clarification_does_not_mutate_history_nonlocal(
@@ -437,6 +538,151 @@ def test_non_cancel_export_error_logs_warning_preserves_files_and_returns_reply(
     assert_no_new_heavy_imports(loaded_before)
 
 
+@pytest.mark.parametrize("prior_summary", [None, b"prior\r\nsummary|\r\n"])
+def test_checkpoint_second_replace_failure_preserves_both_prior_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    prior_summary: bytes | None,
+) -> None:
+    loaded_before = install_heavy_import_guard(monkeypatch)
+    settings = _make_settings(tmp_path, history_checkpoint_turns=10)
+    summary_path = tmp_path / "history_summary.txt"
+    verbatim_path = tmp_path / "history_verbatim.txt"
+    if prior_summary is not None:
+        summary_path.write_bytes(prior_summary)
+    verbatim_path.write_bytes(b"prior-verbatim\r\n")
+    recorder = CallRecorder()
+    ns, _ = load_botcortex_runtime(
+        settings=settings,
+        recorder=recorder,
+        local_only_mode=True,
+        nli_classifier=FakeNLIClassifier(recorder, routes=nli_routes()),
+        is_question=False,
+    )
+    ns["count_index"] = 9
+    ns["after_first"] = True
+    real_replace = ns["os"].replace
+    attempts = []
+
+    def fail_second_publication(source: Any, destination: Any) -> None:
+        path = Path(destination)
+        attempts.append(path.name)
+        if path == verbatim_path:
+            assert summary_path.exists(), "summary publication must have happened"
+            assert summary_path.read_bytes() != prior_summary
+            raise OSError("simulated second destination failure")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(ns["os"], "replace", fail_second_publication)
+    try:
+        with caplog.at_level(logging.WARNING, logger="BotCortex"):
+            assert asyncio.run(ns["talk_history"]("Fault checkpoint")) == "LOCAL_MODEL_REPLY"
+        assert attempts[:2] == ["history_summary.txt", "history_verbatim.txt"]
+        assert ns["count_index"] == 0
+        assert ns["history"][-2:] == ["Human: Fault checkpoint", "Cooper: LOCAL_MODEL_REPLY"]
+        assert verbatim_path.read_bytes() == b"prior-verbatim\r\n"
+        if prior_summary is None:
+            assert not summary_path.exists()
+        else:
+            assert summary_path.read_bytes() == prior_summary
+        assert any("History export failed" in rec.message for rec in caplog.records)
+        assert not list(tmp_path.glob(".history*"))
+    finally:
+        ns["shutdown_workers"]()
+    assert_no_new_heavy_imports(loaded_before)
+
+
+def test_second_filesystem_failure_retains_exact_summary_recovery_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = _make_settings(tmp_path, history_checkpoint_turns=10)
+    summary_path = tmp_path / "history_summary.txt"
+    verbatim_path = tmp_path / "history_verbatim.txt"
+    prior = b"summary before\r\n"
+    summary_path.write_bytes(prior)
+    verbatim_path.write_bytes(b"verbatim before\r\n")
+    recorder = CallRecorder()
+    ns, _ = load_botcortex_runtime(
+        settings=settings,
+        recorder=recorder,
+        local_only_mode=True,
+        nli_classifier=FakeNLIClassifier(recorder, routes=nli_routes()),
+        is_question=False,
+    )
+    ns["count_index"] = 9
+    ns["after_first"] = True
+    real_replace = ns["os"].replace
+
+    def fail_publication_and_recovery(source: Any, destination: Any) -> None:
+        if Path(destination) == verbatim_path or Path(source).suffix == ".rollback":
+            raise OSError("simulated filesystem publication/restore failure")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(ns["os"], "replace", fail_publication_and_recovery)
+    try:
+        with caplog.at_level(logging.WARNING, logger="BotCortex"):
+            assert asyncio.run(ns["talk_history"]("Valid checkpoint reply")) == "LOCAL_MODEL_REPLY"
+        assert ns["count_index"] == 0
+        assert verbatim_path.read_bytes() == b"verbatim before\r\n"
+        retained_backups = list(tmp_path.glob(".history_summary.txt.*.rollback"))
+        assert len(retained_backups) == 1
+        assert retained_backups[0].read_bytes() == prior
+        assert any("History summary rollback failed" in r.message for r in caplog.records)
+        assert ns["history"][-2:] == ["Human: Valid checkpoint reply", "Cooper: LOCAL_MODEL_REPLY"]
+    finally:
+        ns["shutdown_workers"]()
+
+
+@pytest.mark.parametrize("route", ["talk_history", "talk_medium_with_history"])
+@pytest.mark.parametrize("early_stop", ["clarification", "qa"])
+def test_local_early_stop_checkpoint_exports_summary_on_both_routes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, early_stop: str
+) -> None:
+    loaded_before = install_heavy_import_guard(monkeypatch)
+    settings = _make_settings(tmp_path, history_checkpoint_turns=10)
+    recorder = CallRecorder()
+    nli = FakeNLIClassifier(recorder, routes=nli_routes(follow_up=early_stop == "clarification"))
+    ns, _ = load_botcortex_runtime(
+        settings=settings,
+        recorder=recorder,
+        local_only_mode=True,
+        nli_classifier=nli,
+        is_question=early_stop == "qa",
+    )
+    ns["after_first"] = True
+    ns["count_index"] = 8
+    if early_stop == "qa":
+        ns["helpers"].is_question = lambda _text: _async_val(True)
+        ns["helpers"].is_personal = lambda _text: _async_val(False)
+        ns["query_memory"] = lambda _text: _async_val(("A factual answer.", True))
+    # Deterministic summarizer records the actual prospective history. The real
+    # classifier and early-stop route must call it only when the cadence fires.
+    summary_calls = []
+
+    async def record_summary(text: str, history_snapshot: Any = None) -> str:
+        summary_calls.append((text, tuple(history_snapshot)))
+        return "checkpoint summary"
+
+    monkeypatch.setitem(ns, "generate_summary", record_summary)
+    try:
+        reply = asyncio.run(ns[route]("Early stop 9"))
+        assert reply and reply != "LOCAL_MODEL_REPLY"
+        assert ns["count_index"] == 9
+        assert summary_calls == []
+        reply = asyncio.run(ns[route]("Early stop 10"))
+        assert reply and reply != "LOCAL_MODEL_REPLY"
+        assert ns["count_index"] == 0
+        assert len(summary_calls) == 1
+        assert summary_calls[0][1] == tuple(ns["history"])
+        assert summary_calls[0][1][-2:] == ("Human: Early stop 10", f"Cooper: {reply}")
+        assert (tmp_path / "history_summary.txt").read_text() == "checkpoint summary"
+        assert "Human: Early stop 10" in (tmp_path / "history_verbatim.txt").read_text()
+    finally:
+        ns["shutdown_workers"]()
+    assert_no_new_heavy_imports(loaded_before)
+
+
 def test_summary_failure_allows_reply_and_skips_blank_summary_file_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -552,7 +798,7 @@ def test_large_empty_or_failed_generation_leaves_state_clean_and_recovers(
 
 
 @pytest.mark.parametrize(
-    "failure_mode", ["empty_choices", "none_content", "whitespace", "exception"]
+    "failure_mode", ["empty_choices", "none_content", "whitespace", "speaker_marker", "exception"]
 )
 def test_cloud_empty_or_failed_generation_leaves_state_clean_and_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str
@@ -570,6 +816,8 @@ def test_cloud_empty_or_failed_generation_leaves_state_clean_and_recovers(
                 return {"choices": [{"message": {"content": None}}]}
             if failure_mode == "whitespace":
                 return {"choices": [{"message": {"content": "   "}}]}
+            if failure_mode == "speaker_marker":
+                return {"choices": [{"message": {"content": "Cooper:"}}]}
             raise RuntimeError("api outage")
         return {"choices": [{"message": {"content": "Recovered cloud reply"}}]}
 

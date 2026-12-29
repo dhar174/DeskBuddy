@@ -292,7 +292,6 @@ history_nonlocal = [
         "role": "assistant",
         "content": "I'm happy to be your AI assistant! I hope we have fun talking about games and stuff.",
     },
-    {"role": "user", "content": "Me too! Let's keep talking."},
 ]
 
 
@@ -1863,15 +1862,62 @@ def _save_history_export_sync(settings, summary, verbatim, stop):
         settings.prepare_directories()
         summary_path = settings.data_path("history_summary.txt")
         verbatim_path = settings.data_path("history_verbatim.txt")
-        if summary is not None:
-            previous = summary_path.read_text(encoding="utf-8") if summary_path.exists() else ""
+        if summary is None:
+            _atomic_write_history_text(verbatim_path, verbatim)
+            return True
+
+        # Stage an exact-byte rollback copy before changing either destination.
+        # The two legacy files cannot be atomically swapped together. If the
+        # second replace fails normally, restore the former summary while the
+        # export lock still excludes other writers. Do not undo a previously
+        # authorized write on cancellation (#37).
+        previous_bytes = summary_path.read_bytes() if summary_path.exists() else None
+        previous = (
+            previous_bytes.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+            if previous_bytes is not None else ""
+        )
+        rollback_path = None
+        preserve_rollback = False
+        try:
+            if previous_bytes is not None:
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", dir=summary_path.parent, prefix=f".{summary_path.name}.",
+                    suffix=".rollback", delete=False,
+                ) as rollback:
+                    rollback_path = rollback.name
+                    rollback.write(previous_bytes)
+                    rollback.flush()
+                    os.fsync(rollback.fileno())
             if stop.is_set():
                 return False
             _atomic_write_history_text(summary_path, previous + summary)
             if stop.is_set():
                 return False
-        _atomic_write_history_text(verbatim_path, verbatim)
-        return True
+            try:
+                _atomic_write_history_text(verbatim_path, verbatim)
+            except Exception:
+                try:
+                    if rollback_path is None:
+                        summary_path.unlink()
+                    else:
+                        os.replace(rollback_path, summary_path)
+                        rollback_path = None
+                except OSError:
+                    # A second filesystem fault can prevent restoration. Keep
+                    # the exact staged copy for recovery and log that fact.
+                    preserve_rollback = True
+                    logging.getLogger("BotCortex").error(
+                        "History summary rollback failed; inspect the summary and any retained .rollback file."
+                    )
+                    raise
+                raise
+            return True
+        finally:
+            if rollback_path is not None and not preserve_rollback:
+                try:
+                    os.unlink(rollback_path)
+                except OSError:
+                    pass
 
 
 async def is_visual_q(txt):
@@ -1916,7 +1962,12 @@ async def get_follow_up_question(txt, history, *, commit_history=False):
         if history and all(isinstance(entry, dict) for entry in history)
         else history_nonlocal
     )
-    normalized = legacy_history.normalize_openai_messages(source_history)
+    max_messages, max_chars, _ = _history_limits()
+    normalized = legacy_history.bound_history(
+        legacy_history.normalize_openai_messages(source_history),
+        max_messages=max_messages,
+        max_chars=max_chars,
+    )
     messages = [
         entry.to_openai_message() for entry in normalized if entry.role != "system"
     ]
@@ -2178,6 +2229,22 @@ async def _commit_and_export_turn(
 
         checkpoint = count_turn and (count_index + 1 >= checkpoint_turns)
         if checkpoint:
+            if include_summary and route == "local" and summary is None:
+                # Early-stop clarification/QA bypasses generation context.
+                # Summarize the prospective committed history only at cadence,
+                # rather than invoking the model on every such short turn.
+                try:
+                    summary = await generate_summary(
+                        "\n".join(next_history), tuple(next_history)
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logging.getLogger("BotCortex").warning(
+                        "Checkpoint summarization failed (%s); keeping verbatim export.",
+                        type(exc).__name__,
+                    )
+                    summary = ""
             # Consume the checkpoint before awaiting disk I/O so cancellation
             # between summary and verbatim writes cannot replay the summary append.
             count_index = 0
@@ -2192,7 +2259,7 @@ async def _commit_and_export_turn(
                 raise
             except Exception as exc:
                 logging.getLogger("BotCortex").warning(
-                    "History export failed (%s); preserving prior files and keeping turn reply.",
+                    "History export failed (%s); keeping turn reply.",
                     type(exc).__name__,
                 )
         elif count_turn:
@@ -2240,7 +2307,7 @@ async def talk_history(text, *, is_warmup=False):
                 next_after_second=after_second,
                 count_turn=True,
                 commit_history=True,
-                include_summary=False,
+                include_summary=local_only_mode,
             )
     else:
         routed_text = raw_user_text
@@ -2409,7 +2476,12 @@ async def talk_medium_API_with_history(text):
         )
         return ""
     print("Using " + model_name + " model")
-    normalized_snapshot = legacy_history.normalize_openai_messages(history_nonlocal)
+    max_messages, max_chars, _ = _history_limits()
+    normalized_snapshot = legacy_history.bound_history(
+        legacy_history.normalize_openai_messages(history_nonlocal),
+        max_messages=max_messages,
+        max_chars=max_chars,
+    )
     history_snapshot = [entry.to_openai_message() for entry in normalized_snapshot]
     try:
         routed_text, early_stop = await classify_input(raw_user_text, history_snapshot)
@@ -2429,12 +2501,7 @@ async def talk_medium_API_with_history(text):
             "content": "Please reword the following text to make it sound more interesting and to be worded with a relatable and friendly but casual tone, keeping all facts and details the same, as if responding to a direct question:"
             + routed_text,
         }
-        messages = [
-            {
-                "role": "user",
-                "content": "Please reword the following text to make it sound more interesting and to be worded with a relatable and friendly but casual tone, keeping all facts and details the same:",
-            }
-        ]
+        messages = []
         examples = {
             "Data's twin brother is named Lore, and they were both created by Dr. Noonian Soong. Lore was deactivated after he tried to kill Data.": "Oh, you're asking about Data's brother? Yeah, he's got one! His name is Lore, and they were both designed by this genius named Dr. Noonian Soong. But here's the crazy part, is that Lore tried to take out Data, if you can believe it! Naturally, that led to him being shut down (you know, deactivated). Pretty wild stuff, huh?",
             "The test is called the Voight-Kampff test.": "Oh, you're curious about that test, huh? It's known as the Voight-Kampff test! Quite a name, right?",
@@ -2550,7 +2617,7 @@ async def talk_medium_with_history(text):
             next_after_first=after_first,
             count_turn=True,
             commit_history=True,
-            include_summary=False,
+            include_summary=local_only_mode,
         )
 
     history_text = legacy_history.history_to_context_text(
