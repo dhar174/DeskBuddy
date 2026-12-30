@@ -541,6 +541,26 @@ native-alignment speech with a single warm process. A local robot prototype
 has also rendered exact generated speech using sample-clock-driven lip motion,
 with owner-observed audible playback on retained-response trials. This is not
 qualification of this portable API or default hardware activation, does not
-prove mechanical latency, and a fresh capture-to-audible-turn trial remains a
-separate verification step. The private device values and audio evidence are
+prove mechanical latency, and a fresh local capture-to-audible-turn has also been observed in the private prototype. Intermittent acoustic silence on earlier technically drained streams remains under investigation; portable integration and repeated physical qualification are separate. The private device values and audio evidence are
 deliberately not distributed. Portable tests use only synthetic workers.
+
+The portable `deskbuddy.render_clock` module exposes an explicit lower-lip
+calibration supplied by the owner, integer resampling-boundary mapping from
+native spans, current-window-only `RenderLipPlan`, acknowledged/rate-limited
+`LipScheduler`, and independent native-versus-motion clock guards. It does
+not choose or operate a device. Physical adapters must honor the native
+guard before motion or audio writes, permanently quarantine tighter motion
+faults without replay, and perform bounded neutral/detach cleanup through one
+exclusive device owner. The guard does not measure an audio clock on its own.
+The `PeakSummary` stores only counts and maximum numeric peaks by phase of
+the current utterance. An endpoint meter is aggregate before volume
+attenuation, not proof of a particular source or acoustic audibility; an
+own-session meter is stronger process-local evidence but still not proof
+that a person heard the output. No cross-app recording is involved.
+
+Private runtime qualification used actual event-driven Windows render clocks
+and independently observed lower-lip motion alongside correctly heard
+speech, while earlier technically complete playback was inaudible. This
+portable type/clock contract is not a claim that a generic hardware driver
+or any particular calibration is qualified. Keep private device endpoints,
+serial identity, mappings, recordings, and calibration outside tracked source.
