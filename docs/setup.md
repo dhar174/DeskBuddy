@@ -578,7 +578,7 @@ transcript (3-12 s samples, bounded text). Neither this composition nor the
 portable tests write raw audio or transcript to disk. Speech delivery is
 bounded to a concise turn, validates request identity and native sample
 duration, and requires an exact envelope hash and full frame accounting from
-the designated playback adapter. Uncertain cleanup refuses further turns.
+the designated playback adapter. Uncertain cleanup refuses further turns. Capture, synthesis and playback use separate owned child tasks with cooperative deadlines; if an adapter suppresses cancellation or returns after its deadline, the turn is quarantined rather than continuing to downstream output.
 The owner closes the session in finally; no automatic replay or paid fallback.
 The adapter may report a motion fault separately from valid audio drain.
 

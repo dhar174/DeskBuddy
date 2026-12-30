@@ -7,8 +7,9 @@ import hashlib
 import re
 import time
 import uuid
+from collections.abc import Awaitable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, TypeVar
 from urllib.parse import urlsplit
 
 from deskbuddy.aligned_speech import AlignedSpeech, SpeechError, SpeechRequest
@@ -19,6 +20,30 @@ from deskbuddy.providers.openai_compatible import ClientFactory
 from deskbuddy.render_clock import map_sample
 from deskbuddy.settings import Settings
 from deskbuddy.speech_envelope import MonitorWakeEnvelope
+
+CAPTURE_TIMEOUT = 185.0
+SYNTHESIS_TIMEOUT = 20.0
+PLAYBACK_TIMEOUT = 25.0
+_T = TypeVar("_T")
+
+
+async def _await_checked(action: Awaitable[_T], timeout: float) -> _T:
+    """Keep owner cancellation distinct from a dependency swallowing it.
+
+    A child task cannot clear the owner's cancellation count. A dependency
+    that returns after its cooperative deadline is still not successful.
+    Noncooperative drivers must additionally have independent stop bounds.
+    """
+    owner = asyncio.current_task()
+    prior = owner.cancelling() if owner is not None else 0
+    child = asyncio.ensure_future(action)
+    async with asyncio.timeout(timeout) as deadline:
+        value = await child
+    if owner is not None and owner.cancelling() > prior:
+        raise asyncio.CancelledError()
+    if deadline.expired():
+        raise TimeoutError()
+    return value
 
 
 def _bounded_text(value: str, limit: int) -> str:
@@ -114,7 +139,7 @@ class VoiceEmbodiment:
             request = SpeechRequest(uuid.uuid4().hex, text)
             self.stage = "synthesis"
             start = time.perf_counter()
-            speech = await self.provider.synthesize(request)
+            speech = await _await_checked(self.provider.synthesize(request), SYNTHESIS_TIMEOUT)
             self.synthesis_ms = round((time.perf_counter() - start) * 1000)
             if (
                 speech.request_id != request.request_id
@@ -124,7 +149,7 @@ class VoiceEmbodiment:
                 raise SpeechError("invalid_bundle", "Voice bundle identity or duration mismatch")
             self.stage = "playback"
             envelope = MonitorWakeEnvelope(speech)
-            self.receipt = await self.playback.play(envelope)
+            self.receipt = await _await_checked(self.playback.play(envelope), PLAYBACK_TIMEOUT)
             result = self.receipt
             if (
                 not isinstance(result, PlaybackResult)
@@ -206,8 +231,7 @@ class LocalVoiceSession:
         try:
             # UI/capture adapter remains responsible for a finite owner readiness
             # deadline and release of its own stream on cancellation.
-            async with asyncio.timeout(185):
-                utterance = await self.capture.capture()
+            utterance = await _await_checked(self.capture.capture(), CAPTURE_TIMEOUT)
             if not isinstance(utterance, CapturedUtterance):
                 raise SpeechError("invalid_request", "Capture receipt invalid")
             start = time.perf_counter()
