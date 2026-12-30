@@ -370,6 +370,7 @@ must be Larynx's own requirements, not DeskBuddy's new core export. Building it
 from this repository root is not supported. Do not replace its base with a plain
 Python image or claim it has been modernized/tested. TTS restoration belongs to #11.
 
+
 ### Optional guarded OpenAI spending (modern conversation only)
 
 A per-request completion cap is not a monthly budget. To use the guarded modern
@@ -441,3 +442,152 @@ unaffected. Paid live qualification is separate: verify exact project balance,
 current model and tariff first, then use only synthetic text, with a tiny explicit
 token cap and no robot/microphone transcript. The guarded path has offline tests;
 no live provider charge or availability is implied.
+
+## Opt-in aligned speech rehearsal
+
+The modern conversation composition accepts an explicit embodiment dependency.
+The aligned speech slice separates text synthesis, native sample-clock alignment,
+and a rehearsal-only viseme sink. It does not auto-select any device, invoke
+serial/motor commands, capture audio, or replace existing robot speech delivery.
+A composition selecting the legacy reply speech adapter cannot also select an
+embodiment.
+
+An application owner can provide a trusted, fixed local worker invocation,
+an existing absolute bundle directory, and a private pinned voice identity and
+phoneme inventory. Request input is only a bounded text string and request ID.
+The specific worker must emit its typed response, canonical PCM16 mono audio,
+and completion/hash receipt under that request ID. No user-provided model or
+file paths, downloaded weights, serialized Python objects, network fallback,
+or environment-based worker discovery are supported.
+
+The local adapter validates the request and hash-bound audio and native token
+coverage before handing any result to the caller. Sentence text is bounded
+worker metadata, not independent proof of linguistic coverage or semantic
+equivalence to the supplied text. The trusted local phonemizer/model is
+responsible for normalization and pronunciation; the request digest binds
+identity, not a transcript verification claim. Duplicate request IDs are
+rejected; only one request may be active per provider instance and bundle root within the process. The one-shot adapter remains available. The opt-in warm session below supports a bounded persistent worker.
+A cancellation, timeout, malformed result or uncertain worker outcome
+quarantines that instance and its bundle root in the process. In a Windows-to-WSL composition, do not instantiate
+a replacement process until the independently bounded Linux worker has stopped. Cross-process ownership remains an explicit single-owner launch requirement.
+
+Explicitly supplied historical two-value mouth lookup data stays outside the
+repository. Nonlexical spans keep their native sample extent, not assumed
+silence. Exact lookup matches and an explicitly supplied historical fallback
+are distinguished. Without a fallback, an unmapped lexical phoneme fails
+before rehearsal begins. No values are claimed as calibrated actuator targets.
+The rehearsal sink receives typed planned frames only while its playback clock
+shows the corresponding interval active; expired intervals are skipped, not
+replayed. Cancellation attempts playback stop and sink rest once each under
+cooperative deadlines. Any error, timeout, cancellation or unconfirmed cleanup
+quarantines that rehearsal instance before any further output. An operational failure or cancellation also retires the rehearsal even if stop/rest succeed; cleanup cannot undo a partially delivered action. This conservative contract retires even a failure before playback. All operational dependency awaits (synthesis, playback start, clock wait and sink delivery) are owned child tasks with finite cooperative deadlines and absolute monotonic checks. The bundle provider rejects late or cancellation-suppressing worker outcomes and quarantines its root. Noncooperative physical/WSL adapters still need independent termination. Rest is still
+attempted after a stop failure, and original cancellation is preserved. A
+noncooperative dependency cannot be treated as confirmed stopped; this remains
+a fake-only rehearsal seam pending device-level supervision.
+Actual device playback clock validation, physical motor calibration, sustained
+warm synthesis, and opt-in real conversation remain independent gates.
+
+Deterministic qualification: run the aligned speech tests, the conversation
+composition tests, and the typed orchestrator tests. No hardware or paid call
+is needed. Local evidence for a private retained voice/model and historical
+mapping is not packaged, uploaded, or assumed available in another checkout.
+
+
+
+## Playback-only monitor wake envelope
+
+The explicit MonitorWakeEnvelope adds the owner-qualified monitor cue without
+changing the source AlignedSpeech, PCM, native phoneme spans, rate, or weights.
+Its PCM16 mono buffer uses a low-amplitude 440 Hz tone (0.5 s, raised-cosine
+50 ms ramps), 0.3 s silence, original speech body byte-for-byte, and 1 s silent
+tail. All extents are integer samples at 22,050 Hz. Playback sample 17,640 maps
+to native sample zero; the exclusive speech end starts the tail. The
+EnvelopeVisemePlan only permits an active lexical pose inside the exact speech
+body. Nonlexical and zero-width spans, pre-roll, and tail cannot produce a pose.
+A future calibrated controller must ensure rest before pre-roll and at speech
+end and supervise its actual rendered sample clock; this pure plan does not
+claim actual motor actuation, audio-device timing, or transport capability.
+
+LarynxSynthesisProfile separately expresses a canonical digest of the worker
+profile (integer milliscales). The historical default is noise 667, length
+1000, denoiser 2. A separately pinned worker can explicitly adopt a selected
+profile such as length 1350 and return its digest as part of expected
+provenance. Neither the profile object nor the playback envelope silently
+changes the native worker, model or alignment.
+
+
+## Optional warm local speech session
+
+The reusable `WarmInvocation` in `deskbuddy.warm_speech_worker` adopts the
+bounded line-oriented local worker protocol. It accepts an application-owned
+absolute fixed executable/argv, a private worker file and SHA-256, an explicit
+synthesis profile SHA-256, and a maximum of eight turns. No worker is selected
+or started by normal CLI startup. An adapter must configure a finite independent
+worker lifetime (including child termination for WSL launchers); this is an
+external worker responsibility, not guaranteed by stopping a Windows launcher.
+
+`WarmSpeechSession` pairs this lifecycle with `LocalBundleSpeechProvider`,
+validating each completed bundle before use. Prewarm is explicit; one active
+request or prewarm; session-level close reserves ownership before delegation and refuses closure during admitted synthesis; strict ready, response, and close frames; bounded stderr discarded,
+not logged; no automatic restart or replay; and close in the composition's
+finally block. If bundle validation fails after a successful worker response,
+the session is closed. Uncertain cleanup quarantines the invocation and
+requires independent proof that the worker stopped. A trusted worker may
+implement the native profile and voice privately; neither model weights,
+voice metadata, GPU data, nor microphone data are bundled here.
+
+The corresponding private Windows/WSL prototype has produced valid repeated
+native-alignment speech with a single warm process. A local robot prototype
+has also rendered exact generated speech using sample-clock-driven lip motion,
+with owner-observed audible playback on retained-response trials. This is not
+qualification of this portable API or default hardware activation, does not
+prove mechanical latency, and a fresh local capture-to-audible-turn has also been observed in the private prototype. Intermittent acoustic silence on earlier technically drained streams remains under investigation; portable integration and repeated physical qualification are separate. The private device values and audio evidence are
+deliberately not distributed. Portable tests use only synthetic workers.
+
+The portable `deskbuddy.render_clock` module exposes an explicit lower-lip
+calibration supplied by the owner, integer resampling-boundary mapping from
+native spans, current-window-only `RenderLipPlan`, acknowledged/rate-limited
+`LipScheduler`, and independent native-versus-motion clock guards. It does
+not choose or operate a device. Physical adapters must honor the native
+guard before motion or audio writes, permanently quarantine tighter motion
+faults without replay, and perform bounded neutral/detach cleanup through one
+exclusive device owner. The guard does not measure an audio clock on its own.
+The `PeakSummary` stores only counts and maximum numeric peaks by phase of
+the current utterance. An endpoint meter is aggregate before volume
+attenuation, not proof of a particular source or acoustic audibility; an
+own-session meter is stronger process-local evidence but still not proof
+that a person heard the output. No cross-app recording is involved.
+
+Private runtime qualification used actual event-driven Windows render clocks
+and independently observed lower-lip motion alongside correctly heard
+speech, while earlier technically complete playback was inaudible. This
+portable type/clock contract is not a claim that a generic hardware driver
+or any particular calibration is qualified. Keep private device endpoints,
+serial identity, mappings, recordings, and calibration outside tracked source.
+
+## Explicit local voice turn composition
+
+`LocalVoiceSession` in `deskbuddy.local_voice_session` composes an explicit
+operator-owned capture adapter, local conversation provider, owned aligned
+speech provider, and aligned playback adapter. It does not start a microphone
+or audio device by import or normal CLI use. Only an explicit loopback local
+HTTP model configuration is accepted by this voice composition. An owner
+capture adapter must provide Start/Finish/Cancel readiness, independently
+bounded microphone stream closure, and a locally recognized in-memory
+transcript (3-12 s samples, bounded text). Neither this composition nor the
+portable tests write raw audio or transcript to disk. Speech delivery is
+bounded to a concise turn, validates request identity and native sample
+duration, and requires an exact envelope hash and full frame accounting from
+the designated playback adapter. Uncertain cleanup refuses further turns. Capture, generation before commit, synthesis and playback use separate owned child tasks with cooperative deadlines and absolute monotonic checks; if an adapter suppresses cancellation or returns after its deadline, the operation is rejected. Owner cancellation remains cancellation even when a child fails during cleanup. Voice delivery only publishes validated current-request receipt metrics and resets timing for each attempt.
+The owner closes the session in finally; no automatic replay or paid fallback.
+The adapter may report a motion fault separately from valid audio drain.
+
+Use a synthetic capture/playback and injected local client for portable CPU
+tests. A real Windows/WSL implementation must separately supply private
+operator UI and model/device configuration, a trusted local worker, exclusive
+calibrated actuator control, measured render-clock implementation, and
+controlled audio output. These application-local adapters are not shipped
+with personal machine identities, proprietary voice assets, or retained
+recordings. The private proof of a complete audible locally generated turn
+does not qualify every host configuration. No raw owner transcript, audio,
+calibration, or private machine path is required to reproduce the CPU tests.

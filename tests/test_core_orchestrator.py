@@ -504,3 +504,44 @@ import deskbuddy.core
         env={**os.environ, "PYTHONPATH": str(source)},
         timeout=10,
     )
+
+
+async def test_generation_has_single_deadline_with_staggered_start_and_cleanup():
+    model = FakeModel()
+    cleanup_complete = asyncio.Event()
+    cancels = []
+
+    async def complete(request):
+        model.requests.append(request)
+        model.started.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            cancels.append("generation")
+            try:
+                # Longer than the offset of child startup from owner deadline.
+                await asyncio.sleep(0.12)
+            except asyncio.CancelledError:
+                cancels.append("cleanup interrupted")
+                raise
+            cleanup_complete.set()
+            raise
+
+    model.complete = complete
+    core = DeskBuddyOrchestrator(
+        model, system_prompt="Synthetic", limits=CoreLimits(turn_timeout=0.15)
+    )
+    original = core._generate
+
+    async def stagger(turn):
+        # The previous nested timeout started here, after the owner deadline.
+        await asyncio.sleep(0.06)
+        return await original(turn)
+
+    core._generate = stagger
+    with pytest.raises(ProviderError) as error:
+        await core.process_turn(TurnInput("Synthetic"))
+    assert error.value.kind == "timeout"
+    assert model.started.is_set() and cleanup_complete.is_set()
+    assert cancels == ["generation"]
+    assert core.state.committed_turns == 0

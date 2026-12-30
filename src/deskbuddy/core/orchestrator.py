@@ -8,6 +8,8 @@ import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 
+from deskbuddy.async_boundary import await_owned
+
 from .protocols import ChatModel, Embodiment, MemoryStore, RobotTransport, VisionModel
 from .types import (
     ChatDelta,
@@ -289,24 +291,20 @@ class DeskBuddyOrchestrator:
 
     async def _generate(self, turn: TurnInput) -> tuple[ChatResponse, ContextPackage]:
         try:
-            timeout = min(
-                self._limits.turn_timeout, turn.options.timeout or self._limits.turn_timeout
-            )
-            async with asyncio.timeout(timeout):
-                context = await self._context(turn)
-                if turn.stream:
-                    response = await self._stream_response(context.request)
-                else:
-                    response = await self._chat.complete(context.request)
-                if not isinstance(response, ChatResponse):
-                    raise ProviderError("invalid_response", "Invalid model response.")
-                if not response.text.strip():
-                    raise ProviderError("empty_response", "Model returned no content.")
-                if len(response.text) > self._limits.max_output_chars:
-                    raise ProviderError(
-                        "output_limit", "Model response exceeds the configured limit."
-                    )
-                return response, context
+            # process_turn owns the single generation deadline. A nested
+            # timeout here would cancel provider cleanup a second time.
+            context = await self._context(turn)
+            if turn.stream:
+                response = await self._stream_response(context.request)
+            else:
+                response = await self._chat.complete(context.request)
+            if not isinstance(response, ChatResponse):
+                raise ProviderError("invalid_response", "Invalid model response.")
+            if not response.text.strip():
+                raise ProviderError("empty_response", "Model returned no content.")
+            if len(response.text) > self._limits.max_output_chars:
+                raise ProviderError("output_limit", "Model response exceeds the configured limit.")
+            return response, context
         except TimeoutError:
             raise ProviderError("timeout", "Turn generation timed out.") from None
         except ProviderError:
@@ -324,7 +322,13 @@ class DeskBuddyOrchestrator:
         """
         async with self._turn_lock:
             self._require_open()
-            response, context = await self._generate(turn)
+            timeout = min(
+                self._limits.turn_timeout, turn.options.timeout or self._limits.turn_timeout
+            )
+            try:
+                response, context = await await_owned(self._generate(turn), timeout)
+            except TimeoutError:
+                raise ProviderError("timeout", "Turn generation timed out.") from None
             if warmup:
                 return OutputEvent(self._state.committed_turns, response, context)
             pair = (ChatMessage("user", turn.text), ChatMessage("assistant", response.text))
@@ -337,8 +341,9 @@ class DeskBuddyOrchestrator:
                 if self._embodiment is None:
                     return replace(output, speech_delivery="unavailable")
                 try:
-                    async with asyncio.timeout(self._limits.delivery_timeout):
-                        await self._embodiment.speak(response.text)
+                    await await_owned(
+                        self._embodiment.speak(response.text), self._limits.delivery_timeout
+                    )
                 except Exception:
                     # Explicit state marks delivery unknown; do not replay a possibly
                     # executed physical action, and don't commit a second time.
