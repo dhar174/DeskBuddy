@@ -466,8 +466,7 @@ worker metadata, not independent proof of linguistic coverage or semantic
 equivalence to the supplied text. The trusted local phonemizer/model is
 responsible for normalization and pronunciation; the request digest binds
 identity, not a transcript verification claim. Duplicate request IDs are
-rejected; only one request may be active per provider instance and bundle root within the process. The current
-implementation is a bounded one-shot process per synthesis, not a warm worker.
+rejected; only one request may be active per provider instance and bundle root within the process. The one-shot adapter remains available. The opt-in warm session below supports a bounded persistent worker.
 A cancellation, timeout, malformed result or uncertain worker outcome
 quarantines that instance and its bundle root in the process. In a Windows-to-WSL composition, do not instantiate
 a replacement process until the independently bounded Linux worker has stopped. Cross-process ownership remains an explicit single-owner launch requirement.
@@ -516,3 +515,32 @@ profile such as length 1350 and return its digest as part of expected
 provenance. Neither the profile object nor the playback envelope silently
 changes the native worker, model or alignment.
 
+
+## Optional warm local speech session
+
+The reusable `WarmInvocation` in `deskbuddy.warm_speech_worker` adopts the
+bounded line-oriented local worker protocol. It accepts an application-owned
+absolute fixed executable/argv, a private worker file and SHA-256, an explicit
+synthesis profile SHA-256, and a maximum of eight turns. No worker is selected
+or started by normal CLI startup. An adapter must configure a finite independent
+worker lifetime (including child termination for WSL launchers); this is an
+external worker responsibility, not guaranteed by stopping a Windows launcher.
+
+`WarmSpeechSession` pairs this lifecycle with `LocalBundleSpeechProvider`,
+validating each completed bundle before use. Prewarm is explicit; one active
+request; strict ready, response, and close frames; bounded stderr discarded,
+not logged; no automatic restart or replay; and close in the composition's
+finally block. If bundle validation fails after a successful worker response,
+the session is closed. Uncertain cleanup quarantines the invocation and
+requires independent proof that the worker stopped. A trusted worker may
+implement the native profile and voice privately; neither model weights,
+voice metadata, GPU data, nor microphone data are bundled here.
+
+The corresponding private Windows/WSL prototype has produced valid repeated
+native-alignment speech with a single warm process. A local robot prototype
+has also rendered exact generated speech using sample-clock-driven lip motion,
+with owner-observed audible playback on retained-response trials. This is not
+qualification of this portable API or default hardware activation, does not
+prove mechanical latency, and a fresh capture-to-audible-turn trial remains a
+separate verification step. The private device values and audio evidence are
+deliberately not distributed. Portable tests use only synthetic workers.
