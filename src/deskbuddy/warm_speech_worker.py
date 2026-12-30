@@ -324,16 +324,34 @@ class WarmSpeechSession:
     def __init__(self, *, bundles: Path, pins: VoicePins, invocation: WarmInvocation) -> None:
         self.invocation = invocation
         self._active = False
+        self._closing = False
+        self._closed = False
         self.provider = LocalBundleSpeechProvider(
             bundles=bundles, pins=pins, invocation=invocation, timeout=20
         )
 
+    def _reserve(self) -> None:
+        check(
+            not self._closed and not self.invocation.closed and not self.invocation.quarantined,
+            "quarantined",
+            "Warm speech session retired",
+        )
+        check(
+            not self._active and not self._closing,
+            "busy",
+            "Warm speech session already active or closing",
+        )
+        self._active = True
+
     async def prewarm(self) -> None:
-        await self.invocation.prewarm()
+        self._reserve()
+        try:
+            await self.invocation.prewarm()
+        finally:
+            self._active = False
 
     async def synthesize(self, request: SpeechRequest) -> AlignedSpeech:
-        check(not self._active, "busy", "Warm speech session already active")
-        self._active = True
+        self._reserve()
         try:
             return await self.provider.synthesize(request)
         except BaseException:
@@ -346,4 +364,18 @@ class WarmSpeechSession:
             self._active = False
 
     async def aclose(self) -> None:
-        await self.invocation.aclose()
+        if self._closed:
+            return
+        # Reserve at the session level before the invocation child starts
+        # or the bundle provider releases its already-admitted operation.
+        check(
+            not self._active and not self._closing,
+            "busy",
+            "Warm speech session active or closing; cancel first",
+        )
+        self._closing = True
+        try:
+            await self.invocation.aclose()
+        finally:
+            self._closing = False
+            self._closed = True

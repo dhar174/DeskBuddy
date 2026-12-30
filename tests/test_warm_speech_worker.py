@@ -331,3 +331,85 @@ def test_kill_failure_preserves_original_worker_failure():
         assert len(calls) == 1
 
     asyncio.run(test())
+
+
+def test_session_close_cannot_overtake_admitted_synthesis(config):
+    from test_aligned_speech import PINS, bundle
+
+    async def test():
+        proc = Proc()
+
+        class BundlingStdin(Stdin):
+            def write(self, data):
+                frame = json.loads(data)
+                if frame["op"] == "close":
+                    super().write(data)
+                    return
+                self.proc.frames.append(frame)
+                request = frame["request"]
+                raw = bundle(config, w.SpeechRequest(request["request_id"], request["text"]))
+                self.proc.stdout.q.put_nowait(raw + b"\n")
+
+        proc.stdin = BundlingStdin(proc)
+        spawn, calls = factory(proc)
+        inv = new_inv(spawn=spawn)
+        session = w.WarmSpeechSession(bundles=config, pins=PINS, invocation=inv)
+        # Delay invocation entry to exercise already-reserved bundle provider.
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = inv.run
+
+        async def delayed(request):
+            entered.set()
+            await release.wait()
+            return await original(request)
+
+        inv.run = delayed
+        task = asyncio.create_task(session.synthesize(req(1)))
+        await entered.wait()
+        assert not inv.active and session._active
+        with pytest.raises(w.SpeechError) as error:
+            await session.aclose()
+        assert error.value.kind == "busy" and not inv.closed
+        release.set()
+        result = await task
+        assert result.request_id == req(1).request_id and result.samples == 768
+        # The root is still usable for another request; no early retirement.
+        second = await session.synthesize(req(2))
+        assert second.request_id == req(2).request_id
+        assert len(calls) == 1 and [f["op"] for f in proc.frames] == ["synthesize", "synthesize"]
+        await session.aclose()
+        assert proc.frames[-1] == {"op": "close"} and inv.closed
+
+    asyncio.run(test())
+
+
+def test_session_closing_reservation_refuses_new_synthesis(config):
+    async def test():
+        proc = Proc()
+        spawn, calls = factory(proc)
+        inv = new_inv(spawn=spawn)
+        pins = w.VoicePins("test-voice", (("variant", WORKER_SHA),), ((1, "a", "phoneme"),))
+        session = w.WarmSpeechSession(bundles=config, pins=pins, invocation=inv)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = inv.aclose
+
+        async def delayed_close():
+            entered.set()
+            await release.wait()
+            await original()
+
+        inv.aclose = delayed_close
+        task = asyncio.create_task(session.aclose())
+        await entered.wait()
+        with pytest.raises(w.SpeechError) as error:
+            await session.synthesize(req(1))
+        assert error.value.kind == "busy" and not calls
+        release.set()
+        await task
+        with pytest.raises(w.SpeechError) as error:
+            await session.synthesize(req(2))
+        assert error.value.kind == "quarantined" and not calls
+
+    asyncio.run(test())

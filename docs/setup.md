@@ -528,7 +528,7 @@ external worker responsibility, not guaranteed by stopping a Windows launcher.
 
 `WarmSpeechSession` pairs this lifecycle with `LocalBundleSpeechProvider`,
 validating each completed bundle before use. Prewarm is explicit; one active
-request; strict ready, response, and close frames; bounded stderr discarded,
+request or prewarm; session-level close reserves ownership before delegation and refuses closure during admitted synthesis; strict ready, response, and close frames; bounded stderr discarded,
 not logged; no automatic restart or replay; and close in the composition's
 finally block. If bundle validation fails after a successful worker response,
 the session is closed. Uncertain cleanup quarantines the invocation and
