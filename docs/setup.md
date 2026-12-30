@@ -564,3 +564,30 @@ speech, while earlier technically complete playback was inaudible. This
 portable type/clock contract is not a claim that a generic hardware driver
 or any particular calibration is qualified. Keep private device endpoints,
 serial identity, mappings, recordings, and calibration outside tracked source.
+
+## Explicit local voice turn composition
+
+`LocalVoiceSession` in `deskbuddy.local_voice_session` composes an explicit
+operator-owned capture adapter, local conversation provider, owned aligned
+speech provider, and aligned playback adapter. It does not start a microphone
+or audio device by import or normal CLI use. Only an explicit loopback local
+HTTP model configuration is accepted by this voice composition. An owner
+capture adapter must provide Start/Finish/Cancel readiness, independently
+bounded microphone stream closure, and a locally recognized in-memory
+transcript (3-12 s samples, bounded text). Neither this composition nor the
+portable tests write raw audio or transcript to disk. Speech delivery is
+bounded to a concise turn, validates request identity and native sample
+duration, and requires an exact envelope hash and full frame accounting from
+the designated playback adapter. Uncertain cleanup refuses further turns.
+The owner closes the session in finally; no automatic replay or paid fallback.
+The adapter may report a motion fault separately from valid audio drain.
+
+Use a synthetic capture/playback and injected local client for portable CPU
+tests. A real Windows/WSL implementation must separately supply private
+operator UI and model/device configuration, a trusted local worker, exclusive
+calibrated actuator control, measured render-clock implementation, and
+controlled audio output. These application-local adapters are not shipped
+with personal machine identities, proprietary voice assets, or retained
+recordings. The private proof of a complete audible locally generated turn
+does not qualify every host configuration. No raw owner transcript, audio,
+calibration, or private machine path is required to reproduce the CPU tests.
