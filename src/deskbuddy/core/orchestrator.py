@@ -8,6 +8,8 @@ import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 
+from deskbuddy.async_boundary import await_owned
+
 from .protocols import ChatModel, Embodiment, MemoryStore, RobotTransport, VisionModel
 from .types import (
     ChatDelta,
@@ -324,7 +326,13 @@ class DeskBuddyOrchestrator:
         """
         async with self._turn_lock:
             self._require_open()
-            response, context = await self._generate(turn)
+            timeout = min(
+                self._limits.turn_timeout, turn.options.timeout or self._limits.turn_timeout
+            )
+            try:
+                response, context = await await_owned(self._generate(turn), timeout)
+            except TimeoutError:
+                raise ProviderError("timeout", "Turn generation timed out.") from None
             if warmup:
                 return OutputEvent(self._state.committed_turns, response, context)
             pair = (ChatMessage("user", turn.text), ChatMessage("assistant", response.text))
@@ -337,8 +345,9 @@ class DeskBuddyOrchestrator:
                 if self._embodiment is None:
                     return replace(output, speech_delivery="unavailable")
                 try:
-                    async with asyncio.timeout(self._limits.delivery_timeout):
-                        await self._embodiment.speak(response.text)
+                    await await_owned(
+                        self._embodiment.speak(response.text), self._limits.delivery_timeout
+                    )
                 except Exception:
                     # Explicit state marks delivery unknown; do not replay a possibly
                     # executed physical action, and don't commit a second time.

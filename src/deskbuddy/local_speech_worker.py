@@ -29,6 +29,7 @@ from deskbuddy.aligned_speech import (
     SpeechRequest,
     require,
 )
+from deskbuddy.async_boundary import await_owned
 
 SCHEMA = "deskbuddy.larynx.offline.v1"
 MAX_JSON = 262144
@@ -325,8 +326,7 @@ class LocalBundleSpeechProvider:
             self._used.add(request.request_id)
             self._active = True
         try:
-            async with asyncio.timeout(self._timeout):
-                result = await self._invocation.run(request)
+            result = await await_owned(self._invocation.run(request), self._timeout)
             receipt = fields(
                 strict_json(result, 4096),
                 {"request_id", "status", "samples", "sentences", "load_s", "generation_s"},

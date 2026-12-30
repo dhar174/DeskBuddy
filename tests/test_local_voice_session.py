@@ -249,3 +249,165 @@ async def test_delivery_deadline_swallowed_is_unknown_and_retires(tmp_path, monk
     with pytest.raises(SpeechError):
         await session.run_once()
     await session.aclose()
+
+
+async def test_cancelled_generation_uncancel_cannot_commit_or_speak(tmp_path):
+    cap = Capture()
+    speech = Provider(tmp_path)
+    play = Playback()
+    client = FakeClient(_completion("Synthetic answer."))
+    entered = asyncio.Event()
+    original = client.chat.completions.create
+
+    async def suppress(**kwargs):
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            assert task is not None
+            task.uncancel()
+        return await original(**kwargs)
+
+    client.chat.completions.create = suppress
+    session = LocalVoiceSession(
+        settings=settings(),
+        capture=cap,
+        provider=speech,
+        playback=play,
+        client_factory=FakeFactory(client),
+    )
+    task = asyncio.create_task(session.run_once())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert session.core.state.committed_turns == 0
+    assert speech.worker.calls == 0 and play.calls == 0
+    with pytest.raises(SpeechError):
+        await session.run_once()
+    await session.aclose()
+
+
+@pytest.mark.parametrize("phase", ["capture", "synthesis", "playback"])
+async def test_cleanup_error_cannot_mask_owner_cancellation(tmp_path, phase):
+    cap = Capture()
+    speech = Provider(tmp_path)
+    play = Playback()
+    client = FakeClient(_completion("Synthetic answer."))
+    entered = asyncio.Event()
+
+    async def fail_cleanup(*args):
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            raise RuntimeError("synthetic cleanup failure")
+
+    if phase == "capture":
+        cap.capture = fail_cleanup
+    elif phase == "synthesis":
+        speech.synthesize = fail_cleanup
+    else:
+        play.play = fail_cleanup
+    session = LocalVoiceSession(
+        settings=settings(),
+        capture=cap,
+        provider=speech,
+        playback=play,
+        client_factory=FakeFactory(client),
+    )
+    task = asyncio.create_task(session.run_once())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    if phase == "capture":
+        assert not client.calls
+    if phase in ("capture", "synthesis"):
+        assert play.calls == 0
+    with pytest.raises(SpeechError):
+        await session.run_once()
+    await session.aclose()
+
+
+@pytest.mark.parametrize("field", ["request_id", "envelope_sha256", "rendered_frames"])
+async def test_invalid_receipt_cannot_publish_success_metrics(tmp_path, field):
+    from dataclasses import replace
+
+    cap = Capture()
+    speech = Provider(tmp_path)
+    play = Playback()
+    original = play.play
+
+    async def corrupt(envelope):
+        receipt = await original(envelope)
+        values = {"request_id": "x" * 32, "envelope_sha256": "x" * 64, "rendered_frames": 1}
+        return replace(receipt, **{field: values[field]})
+
+    play.play = corrupt
+    session = LocalVoiceSession(
+        settings=settings(),
+        capture=cap,
+        provider=speech,
+        playback=play,
+        client_factory=FakeFactory(FakeClient(_completion("Synthetic answer."))),
+    )
+    result = await session.run_once()
+    assert result["speech_delivery"] == "unknown"
+    assert result["rendered_frames"] == 0 and result["audio_drained"] is False
+    assert session.embodiment.receipt is None
+    await session.aclose()
+
+
+async def test_failed_second_turn_does_not_inherit_telemetry(tmp_path):
+    cap = Capture()
+    speech = Provider(tmp_path)
+    play = Playback()
+    client = FakeClient(_completion("Synthetic answer."))
+    session = LocalVoiceSession(
+        settings=settings(),
+        capture=cap,
+        provider=speech,
+        playback=play,
+        client_factory=FakeFactory(client),
+    )
+    first = await session.run_once()
+    assert first["speech_delivery"] == "delivered" and first["synthesis_ms"] is not None
+    client.response = _completion("x" * 161)
+    second = await session.run_once()
+    assert second["speech_delivery"] == "unknown" and second["synthesis_ms"] is None
+    assert second["rendered_frames"] == 0 and second["audio_drained"] is False
+    assert speech.worker.calls == 1 and play.calls == 1
+    await session.aclose()
+
+
+async def test_capture_synchronously_returns_past_absolute_deadline(tmp_path, monkeypatch):
+    import time
+
+    import deskbuddy.local_voice_session as voice
+
+    cap = Capture()
+    speech = Provider(tmp_path)
+    play = Playback()
+    client = FakeClient(_completion())
+    original = cap.capture
+
+    async def delayed():
+        # Blocks the event-loop so the timeout callback need not have executed.
+        time.sleep(0.05)
+        return await original()
+
+    monkeypatch.setattr(voice, "CAPTURE_TIMEOUT", 0.005)
+    cap.capture = delayed
+    session = LocalVoiceSession(
+        settings=settings(),
+        capture=cap,
+        provider=speech,
+        playback=play,
+        client_factory=FakeFactory(client),
+    )
+    with pytest.raises(TimeoutError):
+        await session.run_once()
+    assert not client.calls and play.calls == 0
+    await session.aclose()

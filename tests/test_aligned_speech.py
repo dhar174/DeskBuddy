@@ -145,9 +145,11 @@ class Worker:
         self.mutate = mutate
         self.calls = 0
         self.block = None
+        self.entered = asyncio.Event()
 
     async def run(self, request):
         self.calls += 1
+        self.entered.set()
         if self.block:
             await self.block.wait()
         return bundle(self.root, request, self.mutate)
@@ -200,7 +202,7 @@ async def test_busy_cancellation_quarantine(tmp_path):
     speech, worker = provider(tmp_path)
     worker.block = asyncio.Event()
     task = asyncio.create_task(speech.synthesize(REQUEST))
-    await asyncio.sleep(0)
+    await worker.entered.wait()
     with pytest.raises(SpeechError) as error:
         await speech.synthesize(SpeechRequest("b" * 32, "Other"))
     assert error.value.kind == "busy"
@@ -229,11 +231,13 @@ class Playback:
         self.calls = []
         self.block = None
         self.late = False
+        self.wait_entered = asyncio.Event()
 
     async def start(self, speech):
         self.calls.append("start")
 
     async def wait_until(self, sample):
+        self.wait_entered.set()
         if self.block:
             await self.block.wait()
         self.calls.append(sample)
@@ -273,7 +277,7 @@ async def test_rehearsal_cancel_stops_and_rests(tmp_path):
     clock, sink = Playback(), Sink()
     clock.block = asyncio.Event()
     task = asyncio.create_task(AlignedSpeechRehearsal(speech, clock, sink, MAPPING).speak("Hello"))
-    await asyncio.sleep(0)
+    await clock.wait_entered.wait()
     assert clock.calls == ["start"]
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -365,7 +369,7 @@ async def test_shared_bundle_root_blocks_parallel_and_quarantined_instances(tmp_
     second, other = provider(tmp_path)
     worker.block = asyncio.Event()
     task = asyncio.create_task(first.synthesize(REQUEST))
-    await asyncio.sleep(0)
+    await worker.entered.wait()
     with pytest.raises(SpeechError) as error:
         await second.synthesize(SpeechRequest("b" * 32, "Other"))
     assert error.value.kind == "busy"
@@ -383,7 +387,9 @@ async def test_shared_bundle_root_blocks_parallel_and_quarantined_instances(tmp_
 async def test_rehearsal_failed_cleanup_quarantines(tmp_path, monkeypatch, phase, failure):
     import deskbuddy.aligned_speech as aligned
 
-    monkeypatch.setattr(aligned, "_CLEANUP_TIMEOUT", 0.01, raising=False)
+    monkeypatch.setattr(
+        aligned, "_CLEANUP_TIMEOUT", 0.01 if "timeout" in failure else 1.0, raising=False
+    )
     speech, worker = provider(tmp_path)
     calls = []
 
@@ -439,7 +445,7 @@ async def test_rehearsal_original_cancel_survives_cleanup_failure(tmp_path):
     clock.stop = stop
     rehearsal = AlignedSpeechRehearsal(speech, clock, sink, MAPPING)
     task = asyncio.create_task(rehearsal.speak("Hello"))
-    await asyncio.sleep(0)
+    await clock.wait_entered.wait()
     assert clock.calls == ["start"]
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -523,3 +529,89 @@ async def test_rehearsal_pre_playback_failure_also_retires_composition(tmp_path)
         await rehearsal.speak("Again")
     assert error.value.kind == "quarantined"
     assert worker.calls == 0
+
+
+@pytest.mark.parametrize("phase", ["synthesis", "start", "wait", "sink"])
+async def test_rehearsal_suppressed_cancellation_has_no_further_output(tmp_path, phase):
+    speech, worker = provider(tmp_path)
+    clock, sink = Playback(), Sink()
+    entered = asyncio.Event()
+    if phase == "synthesis":
+        original = speech.synthesize
+    elif phase == "start":
+        original = clock.start
+    elif phase == "wait":
+        original = clock.wait_until
+    else:
+        original = sink.accept
+
+    async def suppress(*args):
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            assert task is not None
+            task.uncancel()
+        return await original(*args)
+
+    if phase == "synthesis":
+        speech.synthesize = suppress
+    elif phase == "start":
+        clock.start = suppress
+    elif phase == "wait":
+        clock.wait_until = suppress
+    else:
+        sink.accept = suppress
+    rehearsal = AlignedSpeechRehearsal(speech, clock, sink, MAPPING)
+    task = asyncio.create_task(rehearsal.speak("Hello"))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    if phase == "synthesis":
+        assert not clock.calls and not sink.events
+    else:
+        assert clock.calls[-1] == "stop" and sink.events[-1] == "rest"
+        assert len([e for e in sink.events if isinstance(e, tuple)]) <= (
+            1 if phase == "sink" else 0
+        )
+    prior = (worker.calls, list(clock.calls), list(sink.events))
+    with pytest.raises(SpeechError, match="uncertain"):
+        await rehearsal.speak("Again")
+    assert (worker.calls, clock.calls, sink.events) == prior
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_invocation_suppresses_deadline_or_cancel_but_root_quarantined(tmp_path, cancel):
+    entered = asyncio.Event()
+
+    class Suppressing(Worker):
+        async def run(self, request):
+            self.calls += 1
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                assert task is not None
+                task.uncancel()
+            return bundle(self.root, request)
+
+    worker = Suppressing(tmp_path)
+    speech, _ = provider(tmp_path, worker, timeout=1 if cancel else 0.01)
+    second, other = provider(tmp_path)
+    if cancel:
+        task = asyncio.create_task(speech.synthesize(REQUEST))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(SpeechError) as error:
+            await speech.synthesize(REQUEST)
+        assert error.value.kind == "timeout"
+    assert worker.calls == 1
+    with pytest.raises(SpeechError) as error:
+        await second.synthesize(SpeechRequest("d" * 32, "Later"))
+    assert error.value.kind == "quarantined" and other.calls == 0

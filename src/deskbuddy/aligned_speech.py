@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import re
 import struct
@@ -11,11 +10,17 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
+from deskbuddy.async_boundary import await_owned
+
 RATE = 22050
 HOP = 256
 MAX_SAMPLES = RATE * 20
 MAX_WAV_BYTES = 44 + MAX_SAMPLES * 2
 _CLEANUP_TIMEOUT = 2.0
+_SYNTHESIS_TIMEOUT = 120.0
+_START_TIMEOUT = 5.0
+_CLOCK_TIMEOUT = 25.0
+_SINK_TIMEOUT = 2.0
 
 
 class SpeechError(RuntimeError):
@@ -245,16 +250,7 @@ class AlignedSpeechRehearsal:
         self._quarantined = False
 
     async def _bounded_cleanup(self, action: Callable[[], Awaitable[None]]) -> None:
-        task = asyncio.current_task()
-        prior_cancels = task.cancelling() if task is not None else 0
-        async with asyncio.timeout(_CLEANUP_TIMEOUT) as deadline:
-            await action()
-        # Cooperative adapters can catch the timeout/cancellation and return.
-        # Neither situation is proof that playback stopped or the sink rested.
-        if task is not None and task.cancelling() > prior_cancels:
-            raise asyncio.CancelledError()
-        if deadline.expired():
-            raise TimeoutError()
+        await await_owned(action(), _CLEANUP_TIMEOUT)
 
     async def _cleanup(self) -> None:
         failures: list[BaseException] = []
@@ -283,7 +279,7 @@ class AlignedSpeechRehearsal:
         operation_error: BaseException | None = None
         try:
             request = SpeechRequest(uuid.uuid4().hex, text)
-            speech = await self._provider.synthesize(request)
+            speech = await await_owned(self._provider.synthesize(request), _SYNTHESIS_TIMEOUT)
             require(
                 speech.request_id == request.request_id
                 and speech.text_sha256 == hashlib.sha256(text.encode()).hexdigest(),
@@ -291,13 +287,15 @@ class AlignedSpeechRehearsal:
             )
             plan = self._mapping.plan(speech)
             started = True
-            await self._playback.start(speech)
+            await await_owned(self._playback.start(speech), _START_TIMEOUT)
             clock = 0
             for frame in plan:
                 span = frame.span
                 if span.start_sample == span.end_sample:
                     continue
-                sample = await self._playback.wait_until(span.start_sample)
+                sample = await await_owned(
+                    self._playback.wait_until(span.start_sample), _CLOCK_TIMEOUT
+                )
                 require(
                     type(sample) is int
                     and clock <= sample <= speech.samples
@@ -308,8 +306,8 @@ class AlignedSpeechRehearsal:
                 # Late intervals have expired. Never issue a burst of stale
                 # mouth events or normalize away native blank/stress duration.
                 if sample < span.end_sample:
-                    await self._sink.accept(frame, sample)
-            final = await self._playback.wait_until(speech.samples)
+                    await await_owned(self._sink.accept(frame, sample), _SINK_TIMEOUT)
+            final = await await_owned(self._playback.wait_until(speech.samples), _CLOCK_TIMEOUT)
             require(type(final) is int and final == speech.samples, "Playback did not finish")
         except BaseException as error:
             # Cleanup success cannot undo an already delivered or uncertain

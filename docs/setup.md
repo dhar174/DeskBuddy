@@ -480,7 +480,7 @@ The rehearsal sink receives typed planned frames only while its playback clock
 shows the corresponding interval active; expired intervals are skipped, not
 replayed. Cancellation attempts playback stop and sink rest once each under
 cooperative deadlines. Any error, timeout, cancellation or unconfirmed cleanup
-quarantines that rehearsal instance before any further output. An operational failure or cancellation also retires the rehearsal even if stop/rest succeed; cleanup cannot undo a partially delivered action. This conservative contract retires even a failure before playback. Rest is still
+quarantines that rehearsal instance before any further output. An operational failure or cancellation also retires the rehearsal even if stop/rest succeed; cleanup cannot undo a partially delivered action. This conservative contract retires even a failure before playback. All operational dependency awaits (synthesis, playback start, clock wait and sink delivery) are owned child tasks with finite cooperative deadlines and absolute monotonic checks. The bundle provider rejects late or cancellation-suppressing worker outcomes and quarantines its root. Noncooperative physical/WSL adapters still need independent termination. Rest is still
 attempted after a stop failure, and original cancellation is preserved. A
 noncooperative dependency cannot be treated as confirmed stopped; this remains
 a fake-only rehearsal seam pending device-level supervision.
@@ -578,7 +578,7 @@ transcript (3-12 s samples, bounded text). Neither this composition nor the
 portable tests write raw audio or transcript to disk. Speech delivery is
 bounded to a concise turn, validates request identity and native sample
 duration, and requires an exact envelope hash and full frame accounting from
-the designated playback adapter. Uncertain cleanup refuses further turns. Capture, synthesis and playback use separate owned child tasks with cooperative deadlines; if an adapter suppresses cancellation or returns after its deadline, the turn is quarantined rather than continuing to downstream output.
+the designated playback adapter. Uncertain cleanup refuses further turns. Capture, generation before commit, synthesis and playback use separate owned child tasks with cooperative deadlines and absolute monotonic checks; if an adapter suppresses cancellation or returns after its deadline, the operation is rejected. Owner cancellation remains cancellation even when a child fails during cleanup. Voice delivery only publishes validated current-request receipt metrics and resets timing for each attempt.
 The owner closes the session in finally; no automatic replay or paid fallback.
 The adapter may report a motion fault separately from valid audio drain.
 

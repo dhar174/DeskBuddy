@@ -197,18 +197,21 @@ class WarmInvocation:
         self.closed = True
         try:
             if self.proc is not None and self.proc.returncode is None:
+                # Mark uncertainty before attempting termination. A launcher
+                # kill (successful or not) cannot prove a WSL child stopped.
+                self.cleanup_uncertain = True
                 try:
                     self.proc.kill()
                 except ProcessLookupError:
+                    pass
+                except BaseException:
+                    # Never replace the original worker failure or cancellation.
                     pass
                 try:
                     async with asyncio.timeout(5):
                         await self.proc.wait()
                 except BaseException:
-                    self.cleanup_uncertain = True
-                # WSL launcher kill alone cannot prove Linux child stopped,
-                # independent timeout is mandatory before any owner reopens.
-                self.cleanup_uncertain = True
+                    pass
         finally:
             if self.stderr_task is not None:
                 self.stderr_task.cancel()

@@ -287,3 +287,47 @@ def test_worker_creation_flags_are_platform_safe(monkeypatch):
     assert worker_creation_flags() == 0x08000000
     monkeypatch.delattr(subprocess, "CREATE_NO_WINDOW", raising=False)
     assert worker_creation_flags() == 0
+
+
+def test_kill_failure_marks_cleanup_uncertain_and_preserves_cancel():
+    async def test():
+        proc = Proc(stall=True)
+
+        def fail_kill():
+            raise PermissionError("synthetic kill failure")
+
+        proc.kill = fail_kill
+        spawn, calls = factory(proc)
+        inv = new_inv(spawn=spawn)
+        await inv.prewarm()
+        task = asyncio.create_task(inv.run(req(1)))
+        while not proc.frames:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert inv.closed and inv.quarantined and inv.cleanup_uncertain
+        with pytest.raises(w.SpeechError):
+            await inv.run(req(2))
+        assert len(calls) == 1
+
+    asyncio.run(test())
+
+
+def test_kill_failure_preserves_original_worker_failure():
+    async def test():
+        proc = Proc(wrong=True)
+
+        def fail_kill():
+            raise PermissionError("synthetic kill failure")
+
+        proc.kill = fail_kill
+        spawn, calls = factory(proc)
+        inv = new_inv(spawn=spawn)
+        with pytest.raises(w.SpeechError) as error:
+            await inv.run(req(1))
+        assert error.value.kind == "worker_failure"
+        assert inv.closed and inv.quarantined and inv.cleanup_uncertain
+        assert len(calls) == 1
+
+    asyncio.run(test())
