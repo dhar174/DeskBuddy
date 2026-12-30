@@ -480,7 +480,7 @@ The rehearsal sink receives typed planned frames only while its playback clock
 shows the corresponding interval active; expired intervals are skipped, not
 replayed. Cancellation attempts playback stop and sink rest once each under
 cooperative deadlines. Any error, timeout, cancellation or unconfirmed cleanup
-quarantines that rehearsal instance before any further output. Rest is still
+quarantines that rehearsal instance before any further output. An operational failure or cancellation also retires the rehearsal even if stop/rest succeed; cleanup cannot undo a partially delivered action. This conservative contract retires even a failure before playback. Rest is still
 attempted after a stop failure, and original cancellation is preserved. A
 noncooperative dependency cannot be treated as confirmed stopped; this remains
 a fake-only rehearsal seam pending device-level supervision.

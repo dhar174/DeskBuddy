@@ -477,3 +477,49 @@ async def test_external_cleanup_cancel_suppressed_still_propagates(tmp_path):
         await rehearsal.speak("Again")
     assert error.value.kind == "quarantined"
     assert worker.calls == 1
+
+
+@pytest.mark.parametrize("phase", ["start", "wait", "sink"])
+@pytest.mark.parametrize("failure", ["error", "cancel"])
+async def test_rehearsal_operation_failure_quarantines_despite_clean_cleanup(
+    tmp_path, phase, failure
+):
+    speech, worker = provider(tmp_path)
+    clock, sink = Playback(), Sink()
+
+    async def fail(*args):
+        if failure == "cancel":
+            raise asyncio.CancelledError()
+        raise RuntimeError("private operational failure")
+
+    if phase == "start":
+        clock.start = fail
+    elif phase == "wait":
+        clock.wait_until = fail
+    else:
+        sink.accept = fail
+    rehearsal = AlignedSpeechRehearsal(speech, clock, sink, MAPPING)
+    expected = asyncio.CancelledError if failure == "cancel" else RuntimeError
+    with pytest.raises(expected):
+        await rehearsal.speak("Hello")
+    assert clock.calls[-1] == "stop"
+    assert sink.events[-1] == "rest"
+    before = (list(clock.calls), list(sink.events))
+    with pytest.raises(SpeechError) as error:
+        await rehearsal.speak("Again")
+    assert error.value.kind == "quarantined"
+    assert worker.calls == 1
+    assert (clock.calls, sink.events) == before
+
+
+async def test_rehearsal_pre_playback_failure_also_retires_composition(tmp_path):
+    speech, worker = provider(tmp_path)
+    clock, sink = Playback(), Sink()
+    rehearsal = AlignedSpeechRehearsal(speech, clock, sink, MAPPING)
+    with pytest.raises(SpeechError):
+        await rehearsal.speak("")
+    assert worker.calls == 0 and not clock.calls and not sink.events
+    with pytest.raises(SpeechError) as error:
+        await rehearsal.speak("Again")
+    assert error.value.kind == "quarantined"
+    assert worker.calls == 0

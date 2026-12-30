@@ -275,7 +275,7 @@ class AlignedSpeechRehearsal:
 
     async def speak(self, text: str) -> None:
         if self._quarantined:
-            raise SpeechError("quarantined", "Speech rehearsal cleanup is uncertain")
+            raise SpeechError("quarantined", "Speech rehearsal outcome is uncertain")
         if self._active:
             raise SpeechError("busy", "Speech rehearsal already active")
         self._active = True
@@ -312,6 +312,10 @@ class AlignedSpeechRehearsal:
             final = await self._playback.wait_until(speech.samples)
             require(type(final) is int and final == speech.samples, "Playback did not finish")
         except BaseException as error:
+            # Cleanup success cannot undo an already delivered or uncertain
+            # partial operation. Retire the composition on every failure,
+            # including cancellation; no implicit retry even before playback.
+            self._quarantined = True
             operation_error = error
             raise
         finally:
