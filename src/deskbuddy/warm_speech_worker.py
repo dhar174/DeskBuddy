@@ -12,14 +12,17 @@ import contextlib
 import hashlib
 import json
 import re
-import subprocess
-import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from deskbuddy.aligned_speech import AlignedSpeech, SpeechError, SpeechRequest
-from deskbuddy.local_speech_worker import LocalBundleSpeechProvider, VoicePins, strict_json
+from deskbuddy.local_speech_worker import (
+    LocalBundleSpeechProvider,
+    VoicePins,
+    strict_json,
+    worker_creation_flags,
+)
 
 
 def digest(path: Path) -> str:
@@ -155,7 +158,7 @@ class WarmInvocation:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit=4096,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                creationflags=worker_creation_flags(),
             )
             check(
                 self.proc.stdin is not None

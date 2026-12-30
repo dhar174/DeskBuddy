@@ -272,3 +272,18 @@ def test_bundle_validation_failure_closes_successfully_started_session(config):
         assert inv.closed and len(calls) == 1 and proc.frames[-1] == {"op": "close"}
 
     asyncio.run(test())
+
+
+def test_worker_creation_flags_are_platform_safe(monkeypatch):
+    import subprocess
+    import sys
+
+    from deskbuddy.local_speech_worker import worker_creation_flags
+
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert worker_creation_flags() == 0
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert worker_creation_flags() == 0x08000000
+    monkeypatch.delattr(subprocess, "CREATE_NO_WINDOW", raising=False)
+    assert worker_creation_flags() == 0

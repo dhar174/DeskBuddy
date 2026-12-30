@@ -214,6 +214,11 @@ async def _bounded_read(stream: asyncio.StreamReader, limit: int) -> bytes:
     return bytes(result)
 
 
+def worker_creation_flags() -> int:
+    """Windows no-console flag; zero on other platforms with no such symbol."""
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
+
+
 class SubprocessInvocation:
     """Trusted fixed argv, bounded stdin/stdout, no shell or automatic replay."""
 
@@ -232,7 +237,7 @@ class SubprocessInvocation:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            creationflags=worker_creation_flags(),
         )
         assert (
             process.stdin is not None and process.stdout is not None and process.stderr is not None
